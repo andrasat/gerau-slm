@@ -1,7 +1,7 @@
 # Cooking SLM from scratch with routed internal memory — design
 
 Date: 2026-12-20
-Status: draft for approval (revision 2, after two independent reviews and fact-check)
+Status: approved 2026-12-26; working style amended for agent-swarm execution
 
 ## Intent and why
 
@@ -18,9 +18,9 @@ The concrete scenario is a cooking-focused, bilingual (English and Indonesian) s
 
 ## Working style
 
-- Build step by step. Each step includes discussion so the user learns concepts before or alongside code.
+- Build step by step. Each step includes discussion so the user learns concepts before or alongside code; the user may ask for explanations at any point.
 - Architecture can change as understanding grows; design changes are expected.
-- User writes the implementation at each step. Assistant explains concepts first, gives hints, reviews, and coaches.
+- Execution uses the OpenCode swarm configured in this repo: the strong-reasoning orchestrator plans, decomposes, reviews, and integrates; cheaper worker subagents implement scoped tasks; verifier/reviewer subagents check evidence read-only. The user approves plans, decisions, and any canonical design changes.
 - Prefer small, readable code the user can explain.
 - Record decisions and experiments in repository docs.
 
