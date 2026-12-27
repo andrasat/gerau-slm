@@ -1,4 +1,4 @@
-# Handoff / current state — 2026-12-26
+# Handoff / current state — 2026-12-27
 
 Use this to resume on another machine or in a new session.
 
@@ -6,7 +6,7 @@ Use this to resume on another machine or in a new session.
 
 - GitHub: `https://github.com/andrasat/research-slm` (private)
 - Branch: `main`
-- Latest committed docs at handoff: `29f57ab` (no implementation code, no data downloaded yet)
+- Latest committed state at handoff: OpenCode swarm config (GLM-5.3#high orchestrator) and implementation plan draft; no implementation code, no data downloaded yet
 - Clone: `gh repo clone andrasat/research-slm` (needs GitHub auth on the new machine)
 - Contents: `LICENSE` (MIT applies to project code/docs only), `.gitattributes`, `AGENTS.md`, `opencode.jsonc`, `.opencode/`, `docs/`.
 
@@ -14,6 +14,7 @@ Use this to resume on another machine or in a new session.
 
 - `docs/superpowers/specs/2026-12-20-cooking-slm-design.md` — canonical design, **approved 2026-12-26** as revision 2; working style amended for agent-swarm execution. Read this first.
 - `docs/2026-12-19-brainstorm-notes.md` — original discussion notes and background explanations (weights vs memory, FFN key-value memory, modularity, data structures, corpus sources, multimodal notes).
+- `docs/superpowers/plans/2026-12-27-cooking-slm-implementation-plan.md` — step-by-step implementation plan draft (proposed defaults in §6 to confirm).
 - `docs/OPENCODE_SWARM.md` — project agent/model configuration and usage.
 - `AGENTS.md` — working agreements auto-loaded by OpenCode.
 
@@ -23,7 +24,7 @@ Learn the whole SLM stack by building a cooking-focused bilingual (English + Ind
 
 ## Fixed decisions
 
-- Execution uses the project OpenCode swarm: strong-reasoning orchestrator (`opencode-go/kimi-k3.1-pro-fast#max`) plans/delegates/reviews/integrates; cheaper workers (`opencode-go/deepseek-v4.1-flash` variants) implement and verify scoped tasks. User approves plans, decisions, and design changes; explanations/discussion remain part of each step. Architecture changes allowed; no deadline.
+- Flagship orchestrator (`opencode-go/glm-5.3#high`, ~2,640 Go req/5h) plans/delegates/reviews/integrates; cheaper workers (`opencode-go/deepseek-v4.1-flash` variants) implement and verify scoped tasks. Fallback for maximum headroom: `opencode-go/deepseek-v4.1-flash#max` (~43,300 Go req/5h). Effort `high` chosen as Z.ai Code Bench sweet spot (Low ~25% @~48K tokens, High 31.4% @~50K, Max 34.5% @~75K); use `#max` manually only for hard blocked decisions. User approves plans, decisions, and design changes; explanations/discussion remain part of each step. Architecture changes allowed; no deadline.
 - Success = user understands whole system + model runs on budget CPU/GPU at about 100 tok/s decode plus a TTFT/per-question latency target set in planning.
 - Hardware target context: Ryzen 5 3600 (6c/12t, Zen 2 AVX2, 32 GB RAM), AMD RX 5600 XT 6 GB (no CUDA), Python 3.12. CPU-first; GPU acceleration unverified/optional.
 - Current dev machine is a higher-spec Apple M4 Pro (macOS arm64, Python 3.13.9). Code must remain Python 3.12-compatible; dev-machine timings are dev-only. All authoritative benchmarks run on the original Ryzen target PC.
@@ -42,13 +43,14 @@ Learn the whole SLM stack by building a cooking-focused bilingual (English + Ind
 - No implementation code yet.
 - No datasets downloaded or licenses verified live.
 - No hardware throughput benchmarks run yet.
-- Design is approved; next step is drafting the step-by-step implementation plan, then Step 0/1 of build order.
+- Design is approved and the implementation plan draft is written; next step is user review of the proposed defaults in plan §6, then Step 0/1 of build order.
 
 ## Next workflow step
 
-1. Draft the implementation plan from the approved design for user review.
-2. Follow build order in design: synthetic overfit/copy test → CPU throughput pilot → synthetic routing comparison → minimal corpus/tokenizer → dense pretrain/SFT → BM25 RAG → natural reduced comparison → final speed benchmark → phase 2 designs.
+1. User reviews/confirms the proposed defaults in `docs/superpowers/plans/2026-12-27-cooking-slm-implementation-plan.md` §6.
+2. Proceed to Step 0 (scaffold + approved dependency install) and Step 1 (synthetic overfit/copy test), following the plan build order.
+3. Continue build order: CPU throughput pilot → fast synthetic routing comparison → minimal licensed corpus/tokenizer → dense pretrain/SFT → BM25 RAG → natural reduced comparison + full synthetic grid → final speed benchmark → phase 2 designs.
 
 ## Open questions for planning
 
-See "What is left to planner" in the design doc. Main ones: exact hyperparameters, K/top-k/gating, synthetic task design details, static KV cache + custom quantized expert path, dataset license verification, benchmark protocol constants and per-question latency target, eval-size/bootstrap protocol.
+- Confirm plan §6: architecture/vocab defaults, synthetic/natural training budgets, synthetic task scale/exposure, speed/latency targets, eval sizing/bootstrap defaults, dependency install and data license approvals. Original design open questions remain in "What is left to planner" in the design doc.
