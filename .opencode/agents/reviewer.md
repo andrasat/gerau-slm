@@ -1,7 +1,7 @@
 ---
-description: Cheap read-only reviewer; finds correctness, leakage, fairness, and design-compliance issues.
+description: Frontier read-only reviewer (Gemini 4 Neon); finds correctness, leakage, fairness, and design-compliance issues.
 mode: subagent
-model: opencode-go/deepseek-v4.1-flash#max
+model: google/gemini-4-neon#high
 permissions:
   - action: edit
     resource: "*"

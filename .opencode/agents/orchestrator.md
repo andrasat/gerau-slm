@@ -1,7 +1,7 @@
 ---
 description: Strong reasoning lead; plans, decomposes work, delegates to cheaper swarm agents, verifies, reviews, and integrates.
 mode: primary
-model: opencode-go/glm-5.3#high
+model: google/gemini-4-hydrogen#high
 color: "#4f9dff"
 permissions:
   - action: subagent

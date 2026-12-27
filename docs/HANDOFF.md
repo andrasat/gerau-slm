@@ -24,7 +24,7 @@ Learn the whole SLM stack by building a cooking-focused bilingual (English + Ind
 
 ## Fixed decisions
 
-- Flagship orchestrator (`opencode-go/glm-5.3#high`, ~2,640 Go req/5h) plans/delegates/reviews/integrates; cheaper workers (`opencode-go/deepseek-v4.1-flash` variants) implement and verify scoped tasks. Fallback for maximum headroom: `opencode-go/deepseek-v4.1-flash#max` (~43,300 Go req/5h). Effort `high` chosen as Z.ai Code Bench sweet spot (Low ~25% @~48K tokens, High 31.4% @~50K, Max 34.5% @~75K); use `#max` manually only for hard blocked decisions. User approves plans, decisions, and design changes; explanations/discussion remain part of each step. Architecture changes allowed; no deadline.
+- Swarm model mix (updated 2026-12-27): orchestrator = `google/gemini-4-hydrogen#high` on the user's Google API key (tier 1) — **on trial, evaluate over Step 1**; escalation ladder Hydrogen#high → Hydrogen#xhigh → `google/gemini-4-neon#high`; reviewer = `google/gemini-4-neon#high` (low volume, ~$0.17/call); workers (implementer/verifier/explore) stay `opencode-go/deepseek-v4.1-flash` variants on the flat Go quota; pre-Google fallback orchestrator = `opencode-go/glm-5.3#high` (~2,640 Go req/5h; max headroom fallback `deepseek-v4.1-flash#max`, ~43,300 req/5h). Benchmark rationale is third-party/directional — see `docs/OPENCODE_SWARM.md`. User approves plans, decisions, and design changes; explanations/discussion remain part of each step. Architecture changes allowed; no deadline.
 - Success = user understands whole system + model runs on budget CPU/GPU at about 100 tok/s decode plus a TTFT/per-question latency target set in planning.
 - Hardware target context: Ryzen 5 3600 (6c/12t, Zen 2 AVX2, 32 GB RAM), AMD RX 5600 XT 6 GB (no CUDA), Python 3.12. CPU-first; GPU acceleration unverified/optional.
 - Current dev machine is a higher-spec Apple M4 Pro (macOS arm64, Python 3.13.9). Code must remain Python 3.12-compatible; dev-machine timings are dev-only. All authoritative benchmarks run on the original Ryzen target PC.
@@ -50,7 +50,7 @@ Learn the whole SLM stack by building a cooking-focused bilingual (English + Ind
 
 1. Plan §6 review — done 2026-12-27 (approved with amendments; deferred items in plan §6.8).
 2. Step 0 — done 2026-12-27: scaffold + Python 3.12 uv venv, `slm.config` (validation, param counting), example tests + spec-first property suite (`tests/spec_config.py`, P1–P7 incl. CrossHair backend), falsification pass found and fixed real validation defects (record: `docs/experiments/2026-12-27-step0-config-verification.md`).
-3. Next: **Step 1 (synthetic overfit/copy test), spec-first** — orchestrator writes the tokenizer/model/training-loop SPEC before any implementation exists, then implement → falsify → review.
+3. Next: **Step 1 (synthetic overfit/copy test), spec-first** — orchestrator writes the tokenizer/model/training-loop SPEC before any implementation exists, then implement → falsify → review. Step 1 also doubles as the **Gemini 4 Hydrogen#high orchestrator trial** — judge planning/spec quality vs GLM and decide keep-or-revert (see `docs/OPENCODE_SWARM.md`).
 4. Continue build order: CPU throughput pilot (incl. C kernel microbenches) → fast synthetic routing comparison → minimal licensed corpus/tokenizer (+ optional Blood taste) → dense pretrain/SFT → C core v1 → BM25 RAG → natural reduced comparison + full synthetic grid → C core completion + final speed benchmark → phase 2 designs.
 
 ## Open questions for planning

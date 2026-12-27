@@ -1,7 +1,7 @@
 ---
 description: Run a task through the strong-model orchestrator and cheaper worker swarm
 agent: orchestrator
-model: opencode-go/glm-5.3#high
+model: google/gemini-4-hydrogen#high
 ---
 
 Use the swarm workflow to complete this request:
