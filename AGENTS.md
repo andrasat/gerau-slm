@@ -16,6 +16,7 @@ Read first when relevant:
 - Write code compatible with Python 3.12 and CPU-only execution on the target.
 - Keep all numbers, timings, and thread sweeps on the dev machine labeled **dev-only**. Authoritative throughput, latency, quantization, and 100 tok/s measurements happen on the target machine using the committed benchmark protocol.
 - Do not add a hard dependency on Apple Silicon, MPS, CUDA, or Python 3.13-only features.
+- Language split (adopted 2026-12-27, plan §1.8): Python/PyTorch for training and all experiments; a freestanding C inference core (`native/`) is the primary inference/on-device path. Android, embedded/SBC, and WASM builds of the core must work; authoritative speed numbers still come from the Ryzen target only.
 
 ## Phase 1 scope guardrails
 
@@ -38,6 +39,7 @@ Read first when relevant:
 - Workers do not spawn subagents, commit, push, or make architecture decisions. The orchestrator verifies evidence before reporting done.
 - Ask the user before: changing the canonical design, committing/pushing, downloading datasets, adding dependencies, or making benchmark claims.
 - Never invent test, training, or benchmark results.
+- Spec-first verification (adopted 2026-12-27, plan §1.7): modules get a written spec before implementation; every claim carries a mandatory verification level (L0 empirical / L1 example / L2 property-based "no counterexample found" / L3 exhaustive). Hypothesis property-based tests and decidable checks are the workhorses; empirical outcomes are never labeled "verified" or "proven". Verifier agents act as falsifiers — finding a counterexample is a reported success. Never install the PyPI package `crosshair` (2016 squatter); the verification tool is `crosshair-tool`.
 
 ## Repo conventions
 

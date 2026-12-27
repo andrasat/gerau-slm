@@ -34,7 +34,9 @@ src/slm/
   rag.py                     # BM25 index/retrieval + RAG prompts
   bench.py                   # throughput/latency benchmark
 scripts/                     # param_count, overfit test, train/eval/bench entrypoints
-tests/                       # unit, leakage, cache, param-match, smoke tests
+tests/                       # example-based tests (test_*.py) + property suites (spec_*.py, see 1.7)
+native/                      # C inference core (see 1.8): freestanding core, platform builds, C tests
+blood/                       # optional Blood-language taste module (non-critical, see 1.8)
 docs/experiments/            # results, run manifests, decisions
 docs/datasets.md             # license registry + split hashes (no raw data committed)
 data/                        # gitignored raw/processed data and indexes
@@ -88,6 +90,7 @@ Provisional target on the **Ryzen 5 3600** machine, batch 1, greedy decode, stat
 - TTFT: **≤0.5 s** for a ≤256-token prompt.
 - End-to-end QA latency (retrieval + prefill + 32 generated tokens): **≤1.0 s p50, ≤1.5 s p95** on target.
 - Benchmark protocol constants: prompt lengths `{64, 128, 256}`; decode length `100` tokens for throughput; warm-up 5 runs, 20 measured runs; report median/p95, RSS, serialized weight bytes, KV-cache bytes; RAG adds document + index + embedder bytes.
+- Primary engine for the 100 tok/s target is the **C inference core** (`native/`, §1.8); PyTorch remains the reference implementation and differential baseline, with its numbers reported alongside. Android/embedded/WASM builds are required to *work* (build + run + pass parity vectors), but per-device tok/s targets are set later once concrete devices are named — they are not part of the 100 tok/s gate.
 - Quantization quality gate: int8 path must stay within **1.0 percentage point** absolute on the dev primary factual metric and within 2% relative on language loss vs fp32 of the same checkpoint. The quantization decision is **global across internal variants**: if any variant fails the gate, report matched fp32 for all internal variants (optionally also matched int8 for passing variants, clearly labeled). Never compare a quantized variant against an fp32 variant.
 - These are targets, not claims. Step 2 pilot measures reality; architecture/quantization may be adjusted before Step 8 final benchmark. Dev-Mac timings are always labeled dev-only.
 
@@ -99,6 +102,61 @@ Provisional target on the **Ryzen 5 3600** machine, batch 1, greedy decode, stat
 - Bootstrap: 2,000 item-level resamples within each seed for paired differences/CIs; report per-seed results, mean across seeds, and between-seed SD separately; never pool seeds as iid items.
 - Eval-size pilot: synthetic provisional sizes below target 95% CI half-width ≤2.5 pp overall and ≤3.5 pp per language. Note the margin is essentially zero at worst-case p=0.5 (1,600 items → 2.45 pp / 3.46 pp): define item exclusions up front (none post-hoc except documented generation errors), check sensitivity to within-dish fact clustering, and increase test size after the pilot variance check if needed. Record final sizes before touching the final test.
 - Secondary open-ended natural slice (whether to use it at all is decided at Step 7): if used — handwritten bilingual items, user review incl. Indonesian check, rubric, blind judge with model identity and item order hidden/randomized, validated against human labels on a sample of ≥100 items with a stated agreement threshold (e.g., Cohen's κ ≥ 0.6) plus user spot review; never used for primary architecture decisions.
+
+### 1.7 Verification strategy — spec-first, property-based (adopted 2026-12-27)
+
+Replaces the write-code-then-test cycle. Every module gets a spec before implementation, and every claim carries a mandatory verification level:
+
+- **L3 — decidable/exhaustive:** complete check over a finite domain (set identities, exact integer accounting, exhaustive small-case enumeration). Label: "exhaustively checked over ⟨domain⟩".
+- **L2 — adversarially verified:** Hypothesis property-based tests (generated inputs, shrunk counterexamples); CrossHair (Z3 symbolic execution; PyPI package `crosshair-tool`) as Hypothesis's backend where it adds value. Label: "no counterexample found" — never "proven".
+- **L1 — example-based:** pinned example tests (smoke, geometry anchors, exact approved parameter counts).
+- **L0 — empirical measurement:** training/eval/benchmark outcomes under the measurement protocol. **Never labeled "verified" or "proven."**
+- **L4 — machine-checked proofs:** rejected for phase 1 (cost/benefit); revisit only if a pure-logic module demands it.
+
+Workflow per module:
+
+1. **SPEC** (orchestrator, before implementation): signatures, ∀-quantified invariants, target level per property. Specs live as numbered SPEC blocks atop `tests/spec_<module>.py` (Python side) or `native/tests/` (C side).
+2. **IMPLEMENT** (worker): code against the spec.
+3. **FALSIFY** (verifier agent): actively tries to break the invariants — adversarial inputs, boundary values, randomized re-runs; a found counterexample is a *reported success*.
+4. **REVIEW** (reviewer agent): every spec property has an artifact + level label; unlabeled claims rejected.
+5. **EXPERIMENT** (L0 track): empirical outcomes never mix into verification claims.
+
+Rules:
+
+- Property suites must run < 60 s CPU; committed runs use derandomized Hypothesis profiles; exploratory falsification may use randomized seeds.
+- Ecosystem note: the PyPI package named `crosshair` is an unrelated 2016 placeholder — **never install it**; the real tool is `crosshair-tool`. If the Hypothesis `backend="crosshair"` registration cannot be enabled cleanly, CrossHair runs standalone on pure functions and the level stays L2 either way.
+- Step reports include a per-module verification table: property → level → how checked → counterexamples found → residual risk.
+
+Key differential (cross-implementation) properties:
+
+- Python trainer logits ↔ C core logits: identical within stated tolerance on shared checkpoints (L2; random weights + real checkpoints).
+- Python tokenizer ↔ Blood tokenizer: identical encode/decode on committed test-vector files (L2 vector differential).
+- C core memory safety: ASan/UBSan-clean builds + CBMC bounded model checking on kernels where tractable.
+
+Initial module → property map (extended as steps land):
+
+| Module | Properties (target level) |
+| --- | --- |
+| config/param counting | exact approved counts (L3); loop vs independent closed-form identity ∀ valid configs (L2); validation rejects every invalid config (L2); layer-addition delta (L2) |
+| tokenizer | `decode(encode(x)) == x` ∀ byte strings (L2); determinism (L2); merge-order invariants (L2) |
+| splits/synthetic data | 3-way split disjointness + coverage (L3); per-dish occurrence counts == exposure buckets (L3); exact 4M-token accounting (L3); template-family holdout disjointness (L3) |
+| model | causal mask correctness, exhaustive small sizes (L3); tied-weight identity (L3); shape invariants (L1) |
+| routing | renormalized top-k gates sum to 1 (L2); distinct experts (L2); hash router pure/deterministic, exhaustive over a small vocab (L3); random router reproducible (L2); aux-loss range (L2) |
+| KV cache | incremental decode == full recompute within tolerance (L2); cache index arithmetic (L2) |
+| training | every trainable parameter receives nonzero gradient (L2); answer-only masking ⇒ zero prompt-token gradients (L2); same-seed reproducibility (L2) |
+| eval/grading | answer-normalization forms (L2); chance/bits formulas vs hand-computed oracle (L3 small cases); bootstrap preserves item pairing (L2) |
+| rag | index excludes all Unseen docs (L3); chunking loses no tokens (L2); BM25 scores vs hand oracle (L3 small) |
+| bench harness | token counting + percentile math vs oracle (L2); timings themselves are L0 |
+
+### 1.8 Language architecture — hybrid with C inference core (adopted 2026-12-27)
+
+- **Training + all experiments: Python/PyTorch** (unchanged; research velocity lives here — LR sweeps × variants × seeds, MoE routing, BM25, SFT).
+- **Inference engine: freestanding C core** (`native/`) — the primary path for the 100 tok/s target and all on-device deployment. Static pre-allocated KV cache, int8 quantization, no framework, no OS dependencies in `native/core/`. Platform builds in `native/platforms/`: Linux/macOS CLI, Android (NDK), freestanding WASM, embedded cross-builds. Weights export from Python training via a simple documented binary format (fp32; int8 at export/build time).
+- **Why not a full rewrite now:** hand-written backprop for the transformer + MoE routing + aux-loss gradients is weeks-to-months of extra work at high numerical-bug risk, and it would slow the controlled comparisons that are the point of phase 1. An llm.c-style trainer port is recorded as a phase 2 option (Step 9).
+- **No canonical design change:** the approved design leaves the inference stack ("PyTorch CPU, custom kernels, quantization approach") to the planner; the C core is the custom-kernel path. Training stays Python/PyTorch exactly as the design states.
+- **On-device scope (user decision 2026-12-27):** Android phone, embedded/SBC, and browser (WASM). Phase-1 gate: the core must *build and run* on all three (correctness + parity vectors); per-device throughput targets are set when concrete devices are named. Authoritative benchmark numbers remain Ryzen-target-only.
+- **Blood taste module (optional, non-critical):** the byte-BPE tokenizer is additionally ported to Blood (new Anomaly systems language, pre-alpha, MIT) after Step 4, for learning purposes. Verified by committed test vectors generated from the Python tokenizer; nothing depends on it; skippable without affecting any step. Revisit as the language matures.
+- **C core verification:** differential parity vs PyTorch (see 1.7), ASan/UBSan-clean builds, CBMC on kernels where tractable.
 
 ---
 
@@ -167,6 +225,7 @@ Each step: small scoped worker tasks, tests, short report, user review before pr
 
 ### Step 2 — CPU throughput pilot (build order 2)
 - Implement static pre-allocated KV cache + incremental decode; implement gathered top-k expert matmul and dense path; benchmark script for batch 1, threads `{4,6,12}`, prompt lengths `{64,128,256}`, decode 100 tokens; add dynamic int8 dense path and custom int8 expert path.
+- C-core de-risk microbenchmarks (§1.8): early C kernels — dense `256×1024` FFN matmul, gathered top-2-of-5 expert matmul, int8 variants, and a single-token decode step with a static KV cache — built for Linux/macOS, benchmarked on dev-Mac (dev-only) with the committed protocol reserved for the Ryzen target. PyTorch paths remain the reference; these kernels decide C-core feasibility before Step 5b.
 - Run the dev-Mac pilot first (dev-only; validates harness correctness only) and commit the script/protocol. The **Ryzen target-PC run of the committed protocol (dense path, gathered top-k expert matmul, fp32 and int8, threads {4,6,12}) is a required gate**: it runs when the user is at the target machine (work continues on the dev Mac meanwhile; the repo is pulled to the target PC), and its measured numbers — not dev-Mac numbers — set the run-count caps for the Step 7 grid and any throughput-dependent conclusions. Record target-PC results in `docs/experiments/`.
 - Acceptance: KV-cache logits match full-forward within tolerance; benchmark reports median/p95 TTFT, decode tok/s, memory, weight/cache bytes; quantization parity checked on a smoke eval; report includes run-count/token-budget cap guidance for later grid. Dev-Mac numbers are labeled dev-only; the target-PC gate is tracked as an explicit open item that blocks the Step 7 grid and run-count caps (not Step 3 harness validation, which may proceed on dev).
 
@@ -180,11 +239,17 @@ Each step: small scoped worker tasks, tests, short report, user review before pr
 - Write/view license registry and get user approval for each source; download raw data locally, hash, clean/normalize/dedupe; build minimal bilingual corpus and document source/token mix.
 - Build and freeze family-based 3-way splits **first**, then train byte-level BPE only on `Train+SFT` + `Seen-only` raw text (per §3 ordering rule); evaluate vocab cuts; lock vocab; implement language-tagged number/unit normalization; freeze split hashes and eval template families.
 - Acceptance: license registry complete; no raw data in git; tokenizer round-trip/fertility report; chosen vocab justified; split overlap zero; no `Unseen` text and no test questions/templates in the tokenizer training corpus (`test_seen` raw recipes are permitted pretraining text); decontamination checks; tests pass.
+- Optional Blood taste module (§1.8) once the tokenizer lands: port byte-BPE tokenizer to Blood; verify against the Python tokenizer via committed test vectors; non-critical and skippable without affecting any step.
 
 ### Step 5 — Dense pretrain → SFT → frozen eval harness (build order 5)
 - Implement full natural data pipeline, pretraining/SFT loops, checkpoint selection/tuning protocol, pre/post-SFT cloze and post-SFT short-answer eval harness; freeze eval manifest/hash before comparisons.
 - Gate order: establish the dense **synthetic** baseline above chance and below ceiling with interpretable behavior first (design rule); natural-data QA/evaluation work proceeds only after that gate passes. Then run Dense-Small and Dense-Large on synthetic and natural dev as planned, tune LR with matched trials, run seeded repeats; verify eval-size/bootstrap protocol.
 - Acceptance: frozen eval hash; dev results, chance/ceiling, per-language and cross-lingual slices; pre/post SFT comparisons; rerun reproducibility check; dense baseline gate satisfied before Step 7 grid.
+
+### Step 5b — C inference core v1 (dense) + differential verification (§1.8)
+- Implement the freestanding C core for the dense variants: documented weight-export format from Python checkpoints, tokenizer-compatible byte handling, static pre-allocated KV cache, greedy + temperature sampling, CLI build (Linux/macOS).
+- Differential verification per §1.7: C logits == PyTorch logits within stated tolerance, on random weights and on the trained Dense-Small checkpoint (property suite + committed test vectors); ASan/UBSan-clean builds; CBMC on the matmul/KV kernels where tractable.
+- Acceptance: parity properties pass at L2 with no counterexample; the core decodes real checkpoints; build reproduces from a clean checkout; report includes per-kernel timings (dev-only) vs the PyTorch reference.
 
 ### Step 6 — BM25 RAG baseline (build order 6)
 - Implement BM25 index/chunking/retrieval and metrics; build mixed-context SFT sets and RAG generator from the Dense-Small pretrained checkpoint; evaluate no-retrieval, BM25, oracle, distractors-only controls.
@@ -196,12 +261,13 @@ Each step: small scoped worker tasks, tests, short report, user review before pr
 - Secondary open-ended slice (if used): build rubric/items with user review; blind validated judge only for that slice.
 - Acceptance: predeclared grid/runs followed; final test untouched until decisions; results table complete; negative/ambiguous outcomes reported honestly; decisions logged.
 
-### Step 8 — Final inference optimization/quantization + speed benchmark (build order 8)
-- Freeze final protocol and artifacts; benchmark all variants equivalently on the Ryzen target with `{4,6,12}` threads, batch 1, static KV cache, quantization quality gate; report serialized weights, peak RSS, KV-cache bytes, RAG storage, TTFT/decode/end-to-end p50/p95.
-- Acceptance: target machine results reproducible; quality after quantization recorded; success criteria evaluated; all dev-only numbers removed from final claims.
+### Step 8 — C core completion (routed + int8 + platforms) + final speed benchmark (build order 8)
+- Extend the C core to routed experts (gathered top-2-of-5; routing decisions must match PyTorch for parity) and the int8 path under the global quantization quality gate (§1.5). Add platform builds: Android NDK, freestanding WASM, embedded cross-build — each must run the parity vectors.
+- Freeze final protocol and artifacts; benchmark all variants equivalently on the Ryzen target with `{4,6,12}` threads, batch 1, static KV cache; report serialized weights, peak RSS, KV-cache bytes, RAG storage, TTFT/decode/end-to-end p50/p95. PyTorch reference numbers reported alongside C-core numbers, both labeled.
+- Acceptance: target machine results reproducible; quality after quantization recorded; all platform builds pass parity vectors; success criteria evaluated; all dev-only numbers removed from final claims. Optional afterwards: on-device measurements (Android/embedded/WASM) once concrete devices are named — labeled per-device, never mixed into the Ryzen gate.
 
 ### Step 9 — Phase 2 separate designs (later)
-- Explicit key-value/product-key memory, learned K/pruning, multimodal frozen encoders + toy local encoder, video/streaming; each gets its own design review before implementation.
+- Explicit key-value/product-key memory, learned K/pruning, multimodal frozen encoders + toy local encoder, video/streaming; each gets its own design review before implementation. Optional: llm.c-style C trainer port — the full-rewrite path is re-evaluated once the C core and phase-1 experiments are done.
 
 ---
 
@@ -215,3 +281,5 @@ Each step: small scoped worker tasks, tests, short report, user review before pr
 6. Dependencies approved: CPU-only PyTorch, numpy, pytest installed at Step 0 in a project-local Python 3.12 venv (uv; use Python 3.12 from day one rather than 3.13-then-fallback), nothing global, versions pinned.
 7. Dataset downloads/licenses: **not yet approved**; per-source user approval still required at Step 4.
 8. Deferred decisions (decide at the named step): natural-data coupled scale for the reduced comparison (Step 7); vector RAG inclusion (default deferred unless BM25 is a measured bottleneck); secondary open-ended slice and judge validation specifics (Step 7); natural fact-cap thresholds within ≥5–10× repetition and consensus cutoff (after Step 5 capacity pilot).
+9. Verification workflow adopted 2026-12-27 (replaces the normal test-first cycle): spec-first per §1.7 with the L0–L4 ladder (L4 machine-checked proofs rejected for phase 1); Hypothesis property-based verification is the L2 workhorse; CrossHair (`crosshair-tool` on PyPI — the `crosshair` name is an unrelated 2016 squatter package and must never be installed) as backend where feasible; decidable L3 checks for finite domains; empirical outcomes firewalled at L0 and never labeled "verified". Verifier agents take the falsifier role; every claim carries a level label. Plan §1.7 added; AGENTS.md notes added.
+10. Language architecture adopted 2026-12-27: hybrid per §1.8 — Python/PyTorch training/experiments (unchanged) + freestanding **C inference core** as the primary 100 tok/s / on-device path (targets: Android phone, embedded/SBC, browser WASM; per-device speed targets deferred until concrete devices are named) + optional non-critical Blood tokenizer taste module after Step 4. Full rewrite rejected for phase 1 (research-velocity cost; canonical design keeps Python/PyTorch for training); llm.c-style trainer port recorded as a phase 2 option. No canonical design change required — the inference stack was planner territory.

@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "slm"
+version = "0.1.0"
+description = "Tiny bilingual EN/ID cooking small language model: dense FFN vs routed experts vs BM25 RAG"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "torch==2.16.0",
+    "numpy==2.5.5",
+    "pytest==9.2.0",
+    "hypothesis==6.179.0",
+    "crosshair-tool==0.0.118",
+    "hypothesis-crosshair==0.0.34",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["slm*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+python_files = ["test_*.py", "spec_*.py"]

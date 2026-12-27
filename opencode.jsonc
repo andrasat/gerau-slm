@@ -3,6 +3,9 @@
   // Flagship reasoning model for the orchestrator with usable Go allowance. The #max variant is set on the agent.
   "model": "opencode-go/glm-5.3",
   "default_agent": "orchestrator",
+  "websearch": {
+    "provider": "claude-agent",
+  },
   "experimental": {
     "todo": true,
     "subagent_depth": 1

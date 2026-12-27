@@ -6,9 +6,9 @@ Use this to resume on another machine or in a new session.
 
 - GitHub: `https://github.com/andrasat/research-slm` (private)
 - Branch: `main`
-- Latest committed state at handoff: OpenCode swarm config (GLM-5.3#high orchestrator); implementation plan approved 2026-12-27 (not yet committed); no implementation code, no data downloaded yet
+- Latest committed state at handoff: swarm config; implementation plan approved + amended 2026-12-27 (verification strategy §1.7, C-core/Blood language architecture §1.8); Step 0 complete — scaffold, config module, property suite hardened by a falsification pass; no model/training code yet, no data downloaded
 - Clone: `gh repo clone andrasat/research-slm` (needs GitHub auth on the new machine)
-- Contents: `LICENSE` (MIT applies to project code/docs only), `.gitattributes`, `AGENTS.md`, `opencode.jsonc`, `.opencode/`, `docs/`.
+- Contents: `LICENSE` (MIT applies to project code/docs only), `.gitattributes`, `AGENTS.md`, `opencode.jsonc`, `.opencode/`, `docs/`, `pyproject.toml`, `.python-version`, `.gitignore`, `src/slm/`, `tests/`, `scripts/`. Dev env: project-local Python 3.12 venv via uv (`.venv/`, gitignored); deps pinned in `pyproject.toml`.
 
 ## Canonical documents
 
@@ -37,19 +37,21 @@ Learn the whole SLM stack by building a cooking-focused bilingual (English + Ind
 - Explicit key-value/product-key memory moved to phase 2; web-crawl general text pipelines dropped from phase 1; clean Wikipedia/Wikibooks/Wikidata + licensed recipes in phase 1.
 - Models: tiny, 5–15M parameter starting range, tied embeddings, vocab 8k–16k, non-embedding params matched across variants. Exact configs still to be planned.
 - Repository MIT license does not cover NC/SA data, SFT datasets, indexes, or restricted derived weights.
+- Verification workflow (adopted 2026-12-27, plan §1.7): spec-first per module (orchestrator writes the SPEC before implementation), L0–L4 claim ladder, Hypothesis property tests + CrossHair as Z3-guided backend (via `hypothesis-crosshair`), verifier agents take the falsifier role, empirical outcomes never labeled "verified"/"proven". PyPI package `crosshair` is an unrelated 2016 squatter — never install it; the tools are `crosshair-tool` + `hypothesis-crosshair`.
+- Language architecture (adopted 2026-12-27, plan §1.8): Python/PyTorch for training + all experiments; freestanding **C inference core** (`native/`) as the primary 100 tok/s and on-device path (targets: Android phone, embedded/SBC, browser WASM; per-device speed targets deferred until devices are named); optional non-critical **Blood** tokenizer taste module after Step 4. Full rewrite rejected for phase 1; llm.c-style trainer port is a phase 2 option. No canonical design change — the inference stack was planner territory.
 
 ## What has not started
 
-- No implementation code yet.
+- No model/training code yet (Step 1 is next); no C core yet (first C kernels at Step 2); no Blood module yet (after Step 4).
 - No datasets downloaded or licenses verified live.
-- No hardware throughput benchmarks run yet.
-- Design is approved; implementation plan approved 2026-12-27 with review amendments (see plan §6 decision record). Step 0 dependencies pre-approved (CPU PyTorch, numpy, pytest in a project-local Python 3.12 venv via uv). No implementation code yet.
+- No hardware throughput benchmarks run yet (Step 2; Ryzen target-PC run is a gate before Step 7 run caps).
 
 ## Next workflow step
 
-1. Plan §6 review — done 2026-12-27 (approved with amendments; deferred items listed in plan §6.8).
-2. Proceed to Step 0 (scaffold + approved dependency install) and Step 1 (synthetic overfit/copy test), following the plan build order.
-3. Continue build order: CPU throughput pilot → fast synthetic routing comparison → minimal licensed corpus/tokenizer → dense pretrain/SFT → BM25 RAG → natural reduced comparison + full synthetic grid → final speed benchmark → phase 2 designs.
+1. Plan §6 review — done 2026-12-27 (approved with amendments; deferred items in plan §6.8).
+2. Step 0 — done 2026-12-27: scaffold + Python 3.12 uv venv, `slm.config` (validation, param counting), example tests + spec-first property suite (`tests/spec_config.py`, P1–P7 incl. CrossHair backend), falsification pass found and fixed real validation defects (record: `docs/experiments/2026-12-27-step0-config-verification.md`).
+3. Next: **Step 1 (synthetic overfit/copy test), spec-first** — orchestrator writes the tokenizer/model/training-loop SPEC before any implementation exists, then implement → falsify → review.
+4. Continue build order: CPU throughput pilot (incl. C kernel microbenches) → fast synthetic routing comparison → minimal licensed corpus/tokenizer (+ optional Blood taste) → dense pretrain/SFT → C core v1 → BM25 RAG → natural reduced comparison + full synthetic grid → C core completion + final speed benchmark → phase 2 designs.
 
 ## Open questions for planning
 
