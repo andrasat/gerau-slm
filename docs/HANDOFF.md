@@ -6,7 +6,7 @@ Use this to resume on another machine or in a new session.
 
 - GitHub: `https://github.com/andrasat/research-slm` (private)
 - Branch: `main`
-- Latest committed state at handoff: OpenCode swarm config (GLM-5.3#high orchestrator) and implementation plan draft; no implementation code, no data downloaded yet
+- Latest committed state at handoff: OpenCode swarm config (GLM-5.3#high orchestrator); implementation plan approved 2026-12-27 (not yet committed); no implementation code, no data downloaded yet
 - Clone: `gh repo clone andrasat/research-slm` (needs GitHub auth on the new machine)
 - Contents: `LICENSE` (MIT applies to project code/docs only), `.gitattributes`, `AGENTS.md`, `opencode.jsonc`, `.opencode/`, `docs/`.
 
@@ -14,7 +14,7 @@ Use this to resume on another machine or in a new session.
 
 - `docs/superpowers/specs/2026-12-20-cooking-slm-design.md` — canonical design, **approved 2026-12-26** as revision 2; working style amended for agent-swarm execution. Read this first.
 - `docs/2026-12-19-brainstorm-notes.md` — original discussion notes and background explanations (weights vs memory, FFN key-value memory, modularity, data structures, corpus sources, multimodal notes).
-- `docs/superpowers/plans/2026-12-27-cooking-slm-implementation-plan.md` — step-by-step implementation plan draft (proposed defaults in §6 to confirm).
+- `docs/superpowers/plans/2026-12-27-cooking-slm-implementation-plan.md` — step-by-step implementation plan, **approved 2026-12-27 with review amendments** (decision record in plan §6; a few items deferred to named steps).
 - `docs/OPENCODE_SWARM.md` — project agent/model configuration and usage.
 - `AGENTS.md` — working agreements auto-loaded by OpenCode.
 
@@ -43,14 +43,17 @@ Learn the whole SLM stack by building a cooking-focused bilingual (English + Ind
 - No implementation code yet.
 - No datasets downloaded or licenses verified live.
 - No hardware throughput benchmarks run yet.
-- Design is approved and the implementation plan draft is written; next step is user review of the proposed defaults in plan §6, then Step 0/1 of build order.
+- Design is approved; implementation plan approved 2026-12-27 with review amendments (see plan §6 decision record). Step 0 dependencies pre-approved (CPU PyTorch, numpy, pytest in a project-local Python 3.12 venv via uv). No implementation code yet.
 
 ## Next workflow step
 
-1. User reviews/confirms the proposed defaults in `docs/superpowers/plans/2026-12-27-cooking-slm-implementation-plan.md` §6.
+1. Plan §6 review — done 2026-12-27 (approved with amendments; deferred items listed in plan §6.8).
 2. Proceed to Step 0 (scaffold + approved dependency install) and Step 1 (synthetic overfit/copy test), following the plan build order.
 3. Continue build order: CPU throughput pilot → fast synthetic routing comparison → minimal licensed corpus/tokenizer → dense pretrain/SFT → BM25 RAG → natural reduced comparison + full synthetic grid → final speed benchmark → phase 2 designs.
 
 ## Open questions for planning
 
-- Confirm plan §6: architecture/vocab defaults, synthetic/natural training budgets, synthetic task scale/exposure, speed/latency targets, eval sizing/bootstrap defaults, dependency install and data license approvals. Original design open questions remain in "What is left to planner" in the design doc.
+- Plan §6 confirmed 2026-12-27. Still open (deferred to named steps in plan §6.8): pretraining LR grid (Step 3), natural-data coupled scale (Step 7), vector RAG inclusion (default deferred), secondary open-ended slice + judge validation (Step 7), natural fact-cap thresholds (after Step 5 capacity pilot).
+- Dataset downloads/licenses still need per-source user approval at Step 4.
+- Ryzen target-PC availability for the mandatory Step 2 benchmark gate (user runs it when at that machine).
+- Original design open questions remain in "What is left to planner" in the design doc.

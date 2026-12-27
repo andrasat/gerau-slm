@@ -1,11 +1,11 @@
 # Cooking SLM — step-by-step implementation plan
 
 Date: 2026-12-27
-Status: draft for user review (not committed yet)
+Status: approved 2026-12-27 with review amendments (decision record in §6); not committed yet
 Companion design: `docs/superpowers/specs/2026-12-20-cooking-slm-design.md` (approved 2026-12-26)
 Working rules: `AGENTS.md`; swarm setup: `docs/OPENCODE_SWARM.md`
 
-This plan turns the approved design into concrete defaults, build steps, and acceptance checks. Numbers below are proposed defaults; anything marked **[confirm]** should be approved or changed before the relevant step starts.
+This plan turns the approved design into concrete defaults, build steps, and acceptance checks. Defaults below were user-approved 2026-12-27; the **[confirm]** markers are resolved except for the explicitly deferred decisions listed in §6.
 
 ## 0. How work will run
 
@@ -59,7 +59,7 @@ artifacts/                   # gitignored checkpoints, logs, benchmark outputs
 | Routed (active/token) | 4,727,040 | — | — | +0.11% non-emb vs Dense-Small (router params) |
 
 - Router params: `4 routed layers × (256×5) = 5,120`, counted in routed active/stored counts.
-- Parameter-match check: report exact counts and require ≤0.2% mismatch on matched budgets; note that learned router introduces the small +0.11% active difference. For hash/random controls, keep a same-shaped frozen/unused router anchor so stored parameter count matches; report the tiny omitted router-matvec compute.
+- Parameter-match check: report exact counts and require ≤0.2% mismatch on matched budgets; note that learned router introduces the small +0.11% active difference (accepted). For hash/random controls, do not carry dead frozen router parameters: report the resulting −5,120 non-embedding stored/active difference (0.07%) explicitly in the results table.
 - If final vocab/tokenizer choice changes embedding params, regenerate this table with `scripts/param_count.py` before training.
 
 ### 1.3 Routing defaults **[confirm]**
@@ -74,10 +74,10 @@ artifacts/                   # gitignored checkpoints, logs, benchmark outputs
 
 - Pretraining objective: next-token cross-entropy on packed fixed-length sequences (`256` tokens; concatenate with EOS markers; no padding loss).
 - Optimizer: AdamW, betas `(0.9, 0.95)`, eps `1e-8`, weight decay `0.1` on matrices (`0` on norms/embedding if easy to separate), gradient clip `1.0`, fp32 on CPU, deterministic seeds.
-- LR schedule: linear warmup 5% of steps (capped at 200), cosine decay to 10% of peak. Pretraining LR grid `{3e-4, 1e-3, 3e-3}`; same number of tuning trials per variant (3) on dev, chosen once per variant, then final 3 seeds. SFT LR grid `{1e-4, 3e-4, 1e-3}` with matched trial budget.
+- LR schedule: linear warmup 5% of steps (capped at 200), cosine decay to 10% of peak. Pretraining LR grid **decided at Step 3** from observed smoke-run loss-curve stability, candidate points `{3e-4, 6e-4, 1e-3, 3e-3}`; same number of tuning trials per variant, tuned on seed 0, chosen once per variant, then final seeds `{0, 1, 2}`. SFT LR grid `{1e-4, 3e-4, 1e-3}` with matched trial budget and the same tuning-seed rule.
 - Effective batch: `2,048` tokens (8 sequences × 256); micro-batch may be reduced only if memory forces, with gradient accumulation keeping the effective batch fixed.
 - Synthetic pretraining: fixed **4M tokens** per run (fact-bearing stream at controlled exposure plus fact-neutral bilingual recipe filler so all variants see equal tokens).
-- Natural pretraining: fixed **10M tokens** per run (increase only if speed pilot shows underfitting and the same budget is used everywhere); recipe/general mix initial target 80/20, EN/ID 50/50 by tokens, adjusted from measured token proportions; report actual counts.
+- Natural pretraining: fixed **10M tokens** per run (increase only if a quality pilot — held-out language loss still improving at budget end — justifies it, and the same increased budget is then used everywhere); recipe/general mix initial target 80/20, EN/ID 50/50 by tokens, adjusted from measured token proportions; report actual counts.
 - SFT: fixed Q&A set; 2 epochs; identical examples/updates across dense/routed neural variants; prefix/LM loss on answers only (mask prompt tokens) or fixed full-sequence loss chosen once and used everywhere; record exact token/update counts.
 - Logging per run: config, git commit, seed, tokenizer/split hashes, hardware, LR/step/token counts, wall time, losses, checkpoint hashes, eval JSONL. Reproducible rerun on same seed must agree within tolerance.
 
@@ -88,17 +88,17 @@ Provisional target on the **Ryzen 5 3600** machine, batch 1, greedy decode, stat
 - TTFT: **≤0.5 s** for a ≤256-token prompt.
 - End-to-end QA latency (retrieval + prefill + 32 generated tokens): **≤1.0 s p50, ≤1.5 s p95** on target.
 - Benchmark protocol constants: prompt lengths `{64, 128, 256}`; decode length `100` tokens for throughput; warm-up 5 runs, 20 measured runs; report median/p95, RSS, serialized weight bytes, KV-cache bytes; RAG adds document + index + embedder bytes.
-- Quantization quality gate: int8 path must stay within **1.0 percentage point** absolute on the dev primary factual metric and within 2% relative on language loss vs fp32 of the same checkpoint; otherwise keep fp32 for that path and report.
+- Quantization quality gate: int8 path must stay within **1.0 percentage point** absolute on the dev primary factual metric and within 2% relative on language loss vs fp32 of the same checkpoint. The quantization decision is **global across internal variants**: if any variant fails the gate, report matched fp32 for all internal variants (optionally also matched int8 for passing variants, clearly labeled). Never compare a quantized variant against an fp32 variant.
 - These are targets, not claims. Step 2 pilot measures reality; architecture/quantization may be adjusted before Step 8 final benchmark. Dev-Mac timings are always labeled dev-only.
 
 ### 1.6 Evaluation and statistics defaults **[confirm]**
 
-- Primary metric: exact/unit-normalized short-answer accuracy; also report chance, oracle ceiling where defined, and bits/fact above chance = `log2(1/chance) × max(0, (acc − chance)/(1 − chance))`.
+- Primary metric: exact/unit-normalized short-answer accuracy; also report chance and oracle ceiling where defined. Bits/fact above chance = `log2(1/chance) × max(0, (acc − chance)/(1 − chance))` is reported **only on the synthetic task**, with chance defined per fact type as `1/|answer pool|` (committed generator config) and averaged over fact types; bytes-per-stored-fact likewise synthetic-only, defined as serialized non-embedding weight bytes ÷ stored-fact count. Neither is reported for natural data (design rule).
 - Cloze/log-prob probes use identical prompts pre- and post-SFT; generative QA is post-SFT. Report EN and ID separately and cross-lingual pairs.
 - Split discipline: Train+SFT / Seen-only (dev_seen, test_seen) / Unseen (dev_unseen, test_unseen). Never train on eval items/templates; keep final test sealed until decisions are done.
 - Bootstrap: 2,000 item-level resamples within each seed for paired differences/CIs; report per-seed results, mean across seeds, and between-seed SD separately; never pool seeds as iid items.
-- Eval-size pilot: synthetic provisional sizes below target 95% CI half-width ≤2.5 pp overall and ≤3.5 pp per language; adjust after pilot variance, record size before final test.
-- Secondary open-ended natural slice (if used): handwritten bilingual items, user review incl. Indonesian check, rubric, blind judge with identity/order hidden, validated against human labels on a sample; never used for primary architecture decisions.
+- Eval-size pilot: synthetic provisional sizes below target 95% CI half-width ≤2.5 pp overall and ≤3.5 pp per language. Note the margin is essentially zero at worst-case p=0.5 (1,600 items → 2.45 pp / 3.46 pp): define item exclusions up front (none post-hoc except documented generation errors), check sensitivity to within-dish fact clustering, and increase test size after the pilot variance check if needed. Record final sizes before touching the final test.
+- Secondary open-ended natural slice (whether to use it at all is decided at Step 7): if used — handwritten bilingual items, user review incl. Indonesian check, rubric, blind judge with model identity and item order hidden/randomized, validated against human labels on a sample of ≥100 items with a stated agreement threshold (e.g., Cohen's κ ≥ 0.6) plus user spot review; never used for primary architecture decisions.
 
 ---
 
@@ -109,12 +109,13 @@ Goal: primary capacity/exposure test with known facts and independent attributes
 - Universe: **1,600 synthetic dishes × 4 independent facts = 6,400 facts**.
   - Each dish has: (1) ingredient A name + amount/unit, (2) ingredient B name + amount/unit, (3) cook time in minutes, (4) oven temperature in °C. Values/names drawn independently from pools with a fixed seed; check near-zero attribute correlations.
   - Novel dish/ingredient names built from syllable tables (not real recipe names), bilingual spelling/orthography where appropriate.
+  - Answer pools committed with the generator config (ingredient A/B name pools, whole-minute cook-time range, °C temperature range); chance floor = `1/|pool|` per fact type.
 - Splits by dish before any Q&A/template generation:
   - Train+SFT: 800 dishes / 3,200 facts.
   - Seen-only: 400 dishes / 1,600 facts → dev_seen 200 dishes (800 facts), test_seen 200 dishes (800 facts).
   - Unseen: 400 dishes / 1,600 facts → dev_unseen 200, test_unseen 200 (800 facts each).
-- Exposure sweep: assign each pretraining fact/dish a balanced exposure bucket `{1, 2, 4, 8, 16, 32}` times in the pretraining stream; balance across splits, facts, and language condition. The bucket is a property of the raw recipe occurrence count, not extra epochs.
-- Language condition per fact/dish: balanced `EN-only`, `ID-only`, `both` raw pretraining realizations. Evaluate each fact in both EN and ID to measure same-language vs cross-language recall.
+- Exposure sweep: the exposure bucket `{1, 2, 4, 8, 16, 32}` and the language condition (`EN-only`, `ID-only`, `both`) are properties of the **dish/recipe**, not of individual facts — all four facts of a dish share its bucket and language condition; 200 pretraining dishes per bucket, with split/language balance and rounding rules recorded in the generator config. The bucket is a property of the raw recipe occurrence count, not extra epochs; `both` means each occurrence is realized twice (once per language). Report the realized fact-bearing vs fact-neutral filler split of the 4M-token budget (design estimate ~0.7–1.7M fact-bearing / 58–83% filler depending on recipe length) and tune recipe template length/filler so every variant sees exactly 4M tokens.
+- Language condition (per dish, as fixed in the exposure sweep): balanced `EN-only`, `ID-only`, `both` raw pretraining realizations. Evaluate each fact in both EN and ID to measure same-language vs cross-language recall.
 - Recipe text: bilingual templates with generated ingredients, quantities, units, and generic procedural sentences; hold out some recipe-template paraphrases from pretraining/eval overlap so test question templates are never seen in SFT/pretraining. Native Indonesian review of templates.
 - SFT: Q&A pairs generated only from Train+SFT; one question per fact per language initially; held-out question template families for dev/test. Seen-only and Unseen get zero SFT Q&A.
 - Eval/test items: test_seen = 800 facts × 2 languages = 1,600 probe items; dev_seen and unseen mirrored. Include exposure-bucket labels for curves.
@@ -130,10 +131,11 @@ Goal: primary capacity/exposure test with known facts and independent attributes
   2. Permissive recipe seed sets such as `m3hrdadfi/recipe_nlg_lite` (MIT) and `LorthGyu/indonesian-recipes` (MIT), after live license/card check.
   3. Research-restricted/NC sources (e.g. `junwatu/indonesian-recipes`, full RecipeNLG CC BY-NC-SA) only if needed, kept local/restricted per registry and not redistributed.
 - Minimal corpus target: enough clean recipe + general text for natural 10M-token pretraining mix; log language/source/token proportions; oversample Indonesian by measured token proportions if needed (likely needed).
-- Deduplicate by recipe family/source/translation/near-duplicate before splitting; split by family before generating SFT/eval templates; decontaminate general text against final test items.
-- Shared tokenizer: byte-level BPE trained only on permitted pretraining text (no eval/SFT questions), EN/ID balanced to ~50/50 token budget; train up to 16k merges and evaluate cuts at `{8k, 10k, 12k, 16k}` by tokens/word per language, effective context length, token proportions, and embedding cost; pick final vocab (default 12k) before training full models.
+- Order matters: deduplicate by recipe family/source/translation/near-duplicate, then build and freeze the family-based 3-way splits **first**; only then train the tokenizer. Shared tokenizer: byte-level BPE trained only on raw pretraining text of `Train+SFT` + `Seen-only` splits (no `Unseen` text, no SFT/eval questions or templates of any kind), EN/ID balanced to ~50/50 token budget; record the tokenizer training-corpus hash; train up to 16k merges and evaluate cuts at `{8k, 10k, 12k, 16k}` by tokens/word per language, effective context length, token proportions, and embedding cost; pick final vocab (default 12k) before training full models.
 - Language-tagged number/unit normalization for evaluation: normalize Indonesian comma-decimal/dot-thousands (e.g. `1,5 sdt` → 1.5, `1.000 ml` → 1000) vs English conventions, preserving units and fractions; documented and tested.
 - Natural fact subset: after clean recipes, select uniquely-titled recipes repeated ≥5–10×; extract candidate facts with rule-based ingredient/quantity parsing; cluster by `(dish, ingredient/unit)` and keep only consensus values (e.g., ≥80% agreement, no conflicting named variants); discard ambiguous/conflicting questions; cap unique training facts to `min(1,000, estimate from synthetic exposure curve)` after capacity pilot. Natural is secondary; report ambiguity/oracle ceiling.
+- Leakage acceptance (mirrors §2): SFT Q&A generated only from `Train+SFT` recipes; `Seen-only` gets zero SFT Q&A; natural eval question templates/paraphrases held out of SFT and pretraining template pools; final test questions generated before decontamination/tokenizer/pretraining and sealed; `test_seen` raw recipes are permitted pretraining text by design — the exclusion rule applies to test questions/templates, not to seen-only raw text.
+- Derived artifacts: SFT datasets, BM25 indexes, and checkpoints/weights derived from NC/SA or restricted sources stay local, are never committed or redistributed, and are not covered by the repo MIT license (extends the raw-data rule to derived artifacts, gitignored or not).
 
 ---
 
@@ -143,6 +145,9 @@ Goal: primary capacity/exposure test with known facts and independent attributes
 - RAG generator: Dense-Small generator pretrained on the same raw corpus, then SFT on mixed contexts using only Train+SFT Q&A: e.g. 50% gold context + 2 hard distractors, 25% distractors-only, 25% no-context; fix exact mix before comparisons. Prompt includes retrieved contexts and question, fits 256 tokens.
 - Controls: no-retrieval (Step 5 model), BM25 RAG, oracle-context, distractors-only; vector RAG only if later useful as an external Pareto point using a pretrained embedder, reported separately with embedder/index footprint. Never mix vector embedder params into tiny-model matched budgets.
 - End-to-end RAG cost: retrieval wall time + prefill + decode, plus documents + index + embedder bytes, reported separately.
+- Synthetic-task RAG is part of the primary grid, not natural-only: BM25 index over the synthetic pretraining corpus (Train+SFT + Seen-only realizations); generator = Dense-Small pretrained on that corpus; mixed-context SFT with example/token/update budget matched to the internal variants' SFT budget and the same tuning-trial rule; controls (no-retrieval, BM25, oracle, distractors-only) verified on dev before the Step 7 grid.
+- Prompt token budget, enforced when templates are built and re-checked at Step 6: retrieved chunks ≤144 tokens (3×48), generated answer ≤32 tokens, question + template ≤80 tokens, total ≤256.
+- Vector RAG (external Pareto point) is **deferred by default**: include only if BM25 retrieval quality/speed is a measured bottleneck and the user approves; the Flat exact-vector control applies only if vector RAG is included, and HNSW only if exact search is itself a measured bottleneck.
 
 ---
 
@@ -152,7 +157,7 @@ Each step: small scoped worker tasks, tests, short report, user review before pr
 
 ### Step 0 — Project scaffold and environment (after plan approval)
 - Create `.gitignore`, Python project/deps manifest, package skeleton, config dataclasses, `scripts/param_count.py`, smoke test setup.
-- Install CPU PyTorch + pytest + numpy in a project venv only after user approval; keep Python 3.12 compatibility; if dev Python 3.13 cannot install a torch wheel, use Python 3.12 via uv/venv.
+- Install CPU PyTorch + pytest + numpy in a project-local **Python 3.12** venv via uv from day one (user-approved 2026-12-27), so the dev environment matches the target; nothing global; versions pinned.
 - Acceptance: imports and pytest pass; `param_count.py` reports the table above (or corrected counts); CPU forward/backward smoke test passes; no data downloaded.
 
 ### Step 1 — Synthetic overfit/copy test (build order 1)
@@ -162,8 +167,8 @@ Each step: small scoped worker tasks, tests, short report, user review before pr
 
 ### Step 2 — CPU throughput pilot (build order 2)
 - Implement static pre-allocated KV cache + incremental decode; implement gathered top-k expert matmul and dense path; benchmark script for batch 1, threads `{4,6,12}`, prompt lengths `{64,128,256}`, decode 100 tokens; add dynamic int8 dense path and custom int8 expert path.
-- Run dev-Mac pilot (dev-only) and commit the script/protocol so it can be run on the Ryzen target; record any target-PC run in `docs/experiments/`.
-- Acceptance: KV-cache logits match full-forward within tolerance; benchmark reports median/p95 TTFT, decode tok/s, memory, weight/cache bytes; quantization parity checked on a smoke eval; report includes run-count/token-budget cap guidance for later grid.
+- Run the dev-Mac pilot first (dev-only; validates harness correctness only) and commit the script/protocol. The **Ryzen target-PC run of the committed protocol (dense path, gathered top-k expert matmul, fp32 and int8, threads {4,6,12}) is a required gate**: it runs when the user is at the target machine (work continues on the dev Mac meanwhile; the repo is pulled to the target PC), and its measured numbers — not dev-Mac numbers — set the run-count caps for the Step 7 grid and any throughput-dependent conclusions. Record target-PC results in `docs/experiments/`.
+- Acceptance: KV-cache logits match full-forward within tolerance; benchmark reports median/p95 TTFT, decode tok/s, memory, weight/cache bytes; quantization parity checked on a smoke eval; report includes run-count/token-budget cap guidance for later grid. Dev-Mac numbers are labeled dev-only; the target-PC gate is tracked as an explicit open item that blocks the Step 7 grid and run-count caps (not Step 3 harness validation, which may proceed on dev).
 
 ### Step 3 — Synthetic controlled task + fast routing comparison (build order 3)
 - Implement synthetic generator/splits/templates/exposure buckets from Section 2; use byte/short-form provisional task for fast runs if final tokenizer is not built yet; verify independence and split/template leakage tests.
@@ -173,12 +178,12 @@ Each step: small scoped worker tasks, tests, short report, user review before pr
 
 ### Step 4 — Minimal licensed corpus, tokenizer, splits (build order 4)
 - Write/view license registry and get user approval for each source; download raw data locally, hash, clean/normalize/dedupe; build minimal bilingual corpus and document source/token mix.
-- Train byte-level BPE on permitted pretraining text; evaluate vocab cuts; lock vocab; implement language-tagged number/unit normalization; build family-based 3-way splits and leakage checks; freeze split hashes and eval template families.
-- Acceptance: license registry complete; no raw data in git; tokenizer round-trip/fertility report; chosen vocab justified; split overlap zero; unseen/test not in tokenizer; decontamination checks; tests pass.
+- Build and freeze family-based 3-way splits **first**, then train byte-level BPE only on `Train+SFT` + `Seen-only` raw text (per §3 ordering rule); evaluate vocab cuts; lock vocab; implement language-tagged number/unit normalization; freeze split hashes and eval template families.
+- Acceptance: license registry complete; no raw data in git; tokenizer round-trip/fertility report; chosen vocab justified; split overlap zero; no `Unseen` text and no test questions/templates in the tokenizer training corpus (`test_seen` raw recipes are permitted pretraining text); decontamination checks; tests pass.
 
 ### Step 5 — Dense pretrain → SFT → frozen eval harness (build order 5)
 - Implement full natural data pipeline, pretraining/SFT loops, checkpoint selection/tuning protocol, pre/post-SFT cloze and post-SFT short-answer eval harness; freeze eval manifest/hash before comparisons.
-- Run Dense-Small and Dense-Large on synthetic/natural dev as planned, tune LR with matched trials, run seeded repeats; establish dense baselines above chance and below ceiling; verify eval-size/bootstrap protocol.
+- Gate order: establish the dense **synthetic** baseline above chance and below ceiling with interpretable behavior first (design rule); natural-data QA/evaluation work proceeds only after that gate passes. Then run Dense-Small and Dense-Large on synthetic and natural dev as planned, tune LR with matched trials, run seeded repeats; verify eval-size/bootstrap protocol.
 - Acceptance: frozen eval hash; dev results, chance/ceiling, per-language and cross-lingual slices; pre/post SFT comparisons; rerun reproducibility check; dense baseline gate satisfied before Step 7 grid.
 
 ### Step 6 — BM25 RAG baseline (build order 6)
@@ -200,11 +205,13 @@ Each step: small scoped worker tasks, tests, short report, user review before pr
 
 ---
 
-## 6. Decisions to confirm before starting
+## 6. Decision record — resolved 2026-12-27 (user review)
 
-1. Architecture/vocab defaults in §1.2: `d=256, L=6/10, K=5, top_k=2, expert hidden=512, context=256, vocab=12k` (or changes).
-2. Training budgets and LR/tuning grid in §1.4: synthetic 4M tokens, natural 10M tokens, 3 seeds, matched LR trials.
-3. Synthetic task scale/splits/exposure §2: 1,600 dishes, 6,400 facts, exposure buckets `{1,2,4,8,16,32}`, language conditions.
-4. Speed/latency targets and int8 quality gate in §1.5.
-5. Eval sizing/bootstrap defaults in §1.6 and natural fact cap approach in §3.
-6. Permission to install Python dependencies (PyTorch CPU, pytest, numpy) at Step 0, and dataset sources/license approvals at Step 4.
+1. Plan approved with the review amendments folded into this revision: required target-PC Step 2 gate, no dead router anchor for hash/random controls, exposure bucket/language as dish-level properties with token accounting, global quantization decision across variants, splits-before-tokenizer ordering, derived-artifact license rule, synthetic-task RAG instantiation, dense-synthetic-gate ordering, chance-pool and bits/fact scoping, eval-size margin handling.
+2. Architecture/vocab defaults §1.2 confirmed: `d=256, L=6/10, K=5, top_k=2, expert hidden=512, context=256, vocab=12k`. Parameter table verified independently twice; ≤0.2% mismatch tolerance accepted (learned-router +0.11% active difference documented).
+3. Training budgets §1.4 confirmed: synthetic 4M tokens, natural 10M tokens, final seeds `{0,1,2}`, matched tuning trials tuned on seed 0. **Pretraining LR grid deferred to Step 3** — choose from `{3e-4, 6e-4, 1e-3, 3e-3}` based on smoke-run loss-curve stability.
+4. Speed/latency targets §1.5 confirmed as targets (not claims). Logistics: work continues on the dev Mac; the repo is pulled to the Ryzen target PC when the user is at it, and the committed Step 2 protocol run there is the authoritative pilot and a gate for Step 7 run caps. All dev-Mac numbers stay labeled dev-only.
+5. Eval sizing/bootstrap §1.6 and natural fact cap approach §3 confirmed.
+6. Dependencies approved: CPU-only PyTorch, numpy, pytest installed at Step 0 in a project-local Python 3.12 venv (uv; use Python 3.12 from day one rather than 3.13-then-fallback), nothing global, versions pinned.
+7. Dataset downloads/licenses: **not yet approved**; per-source user approval still required at Step 4.
+8. Deferred decisions (decide at the named step): natural-data coupled scale for the reduced comparison (Step 7); vector RAG inclusion (default deferred unless BM25 is a measured bottleneck); secondary open-ended slice and judge validation specifics (Step 7); natural fact-cap thresholds within ≥5–10× repetition and consensus cutoff (after Step 5 capacity pilot).
