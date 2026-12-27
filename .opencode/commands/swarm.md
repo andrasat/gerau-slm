@@ -1,7 +1,7 @@
 ---
 description: Run a task through the strong-model orchestrator and cheaper worker swarm
 agent: orchestrator
-model: opencode-go/kimi-k3.1-pro-fast#max
+model: opencode-go/glm-5.3#high
 ---
 
 Use the swarm workflow to complete this request:

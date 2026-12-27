@@ -1,7 +1,7 @@
 ---
 description: Strong reasoning lead; plans, decomposes work, delegates to cheaper swarm agents, verifies, reviews, and integrates.
 mode: primary
-model: opencode-go/kimi-k3.1-pro-fast#max
+model: opencode-go/glm-5.3#high
 color: "#4f9dff"
 permissions:
   - action: subagent
