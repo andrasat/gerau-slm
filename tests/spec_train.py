@@ -13,6 +13,7 @@ Required public interface (`src/slm/train.py`):
     max_steps: int = 500
     warmup_steps: int = 25
     batch_size: int = 16
+    grad_accum_steps: int = 1
     seed: int = 0
 
   @dataclass(frozen=True)
@@ -93,6 +94,13 @@ P6 (L1 + L2, Hypothesis): Validation: invalid TrainConfig values (non-int/bool i
     min_lr_ratio outside [0, 1], weight_decay < 0, grad_clip <= 0, max_steps < 1,
     warmup_steps < 0 or > max_steps, batch_size < 1, seed < 0, invalid betas) raise ValueError.
 P7 (L2, CrossHair backend): lr_at_step exact upper bound and endpoint identity under symbolic inputs.
+P8 (L2, Hypothesis): Aux-loss routing updates & gradient accumulation:
+    - Training a routed("learned") model via train_steps optimizes lm_loss + aux_loss
+      (computed per micro-batch) and produces nonzero weight updates on LearnedRouter.gate.weight.
+    - grad_accum_steps < 1 or non-int raises ValueError.
+    - For models without batch-coupled aux loss (dense and hash-routed) over identical
+      valid-token-count micro-batches (batch_size=2, grad_accum_steps=2 vs batch_size=4,
+      grad_accum_steps=1), parameter updates agree within atol=1e-5.
 """
 
 from __future__ import annotations
@@ -482,3 +490,102 @@ def test_p7_lr_at_step_bounds_symbolic(max_steps: int, warmup_steps: int, step: 
     if warmup_steps < max_steps:
         end_val = lr_at_step(max_steps - 1, cfg)
         assert end_val == pytest.approx(cfg.lr * cfg.min_lr_ratio, rel=1e-9, abs=1e-12)
+
+
+# ---------------------------------------------------------------------------
+# P8 (L2): Aux-loss training for routed("learned") & gradient accumulation
+# ---------------------------------------------------------------------------
+
+
+@TEST_SETTINGS
+@given(seed=st.integers(min_value=0, max_value=500))
+def test_p8_routed_aux_loss_training_updates_router(seed: int):
+    tok = ByteTokenizer()
+    mcfg = ModelConfig(
+        n_layers=3,
+        ffn_hidden=32,
+        vocab_size=tok.vocab_size,
+        context_length=32,
+        d_model=16,
+        n_heads=2,
+        head_dim=8,
+        routed_layers=(2,),
+        n_experts=4,
+        top_k=2,
+        expert_hidden=16,
+        router_type="learned",
+    )
+    tcfg = TrainConfig(lr=1e-2, max_steps=4, warmup_steps=1, batch_size=2, seed=seed)
+    examples = [
+        encode_qa_pair("Q: a?", "x", tok, max_length=32),
+        encode_qa_pair("Q: b?", "y", tok, max_length=32),
+        encode_qa_pair("Q: c?", "z", tok, max_length=32),
+    ]
+    set_seed(seed)
+    model = TransformerLM(mcfg)
+    gate_before = model.blocks[2].ffn.router.gate.weight.detach().clone()
+    with tempfile.TemporaryDirectory() as tmpdir:
+        log_path = Path(tmpdir) / "metrics.jsonl"
+        res = train_steps(model, examples, tcfg, pad_id=tok.pad_id, log_path=log_path)
+        rows = [json.loads(line) for line in log_path.read_text().splitlines()]
+    gate_after = model.blocks[2].ffn.router.gate.weight.detach()
+    assert res.steps == 4
+    assert not torch.equal(gate_before, gate_after)
+    assert all(row["aux_loss"] > 0.0 for row in rows)
+    assert all(row["loss"] == pytest.approx(row["lm_loss"] + row["aux_loss"], rel=1e-9) for row in rows)
+
+
+@TEST_SETTINGS
+@given(
+    router_type=st.sampled_from(["dense", "hash"]),
+    seed=st.integers(min_value=0, max_value=200),
+)
+def test_p8_grad_accum_equivalence_and_validation(router_type: str, seed: int):
+    with pytest.raises(ValueError):
+        TrainConfig(grad_accum_steps=0)
+    with pytest.raises(ValueError):
+        TrainConfig(grad_accum_steps=True)
+
+    tok = ByteTokenizer()
+    if router_type == "dense":
+        mcfg = ModelConfig(
+            n_layers=1,
+            ffn_hidden=32,
+            vocab_size=tok.vocab_size,
+            context_length=32,
+            d_model=16,
+            n_heads=2,
+            head_dim=8,
+        )
+    else:
+        mcfg = ModelConfig(
+            n_layers=3,
+            ffn_hidden=32,
+            vocab_size=tok.vocab_size,
+            context_length=32,
+            d_model=16,
+            n_heads=2,
+            head_dim=8,
+            routed_layers=(2,),
+            n_experts=4,
+            top_k=2,
+            expert_hidden=16,
+            router_type="hash",
+        )
+    # Identical length examples so batching 4 vs 2x2 has identical padding/masking.
+    examples = [
+        encode_qa_pair("Q: aa?", "x1", tok, max_length=32),
+        encode_qa_pair("Q: bb?", "y2", tok, max_length=32),
+        encode_qa_pair("Q: cc?", "z3", tok, max_length=32),
+        encode_qa_pair("Q: dd?", "w4", tok, max_length=32),
+    ]
+    set_seed(seed)
+    m_full = TransformerLM(mcfg, router_salt=seed)
+    set_seed(seed)
+    m_acc = TransformerLM(mcfg, router_salt=seed)
+
+    train_steps(m_full, examples, TrainConfig(lr=1e-3, max_steps=1, warmup_steps=0, batch_size=4, grad_accum_steps=1, seed=seed), pad_id=tok.pad_id)
+    train_steps(m_acc, examples, TrainConfig(lr=1e-3, max_steps=1, warmup_steps=0, batch_size=2, grad_accum_steps=2, seed=seed), pad_id=tok.pad_id)
+
+    for p1, p2 in zip(m_full.parameters(), m_acc.parameters()):
+        assert torch.allclose(p1, p2, atol=1e-5)

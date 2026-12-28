@@ -1,98 +1,127 @@
-"""SPEC — slm.data (Step 1 tiny synthetic overfit/copy dataset)
+"""SPEC — slm.data (Step 1 overfit/copy + Step 3 Section-2 synthetic corpus & packing)
 Verification levels per plan §1.7.
 
 Required public interface (`src/slm/data.py`):
-  @dataclass(frozen=True)
-  class EncodedExample:
-    input_ids: tuple[int, ...]
-    target_ids: tuple[int, ...]
+  # --- Step 1 (preserved) ---
+  EncodedExample, EvalProbe, CopyDataset, OverfitDataset,
+  encode_lm_text, encode_qa_pair, make_copy_dataset, make_overfit_fact_dataset, collate_batch
 
-  @dataclass(frozen=True)
-  class EvalProbe:
+  # --- Step 3 (Section 2 synthetic controlled bilingual task + packing) ---
+  EXPOSURE_BUCKETS: tuple[int, ...] = (1, 2, 4, 8, 16, 32)
+  LANG_CONDITIONS: tuple[str, ...] = ("en", "id", "both")
+  SYNTHETIC_SPLITS: tuple[str, ...] = ("train_sft", "dev_seen", "test_seen", "dev_unseen", "test_unseen")
+
+  @dataclass(frozen=True) class SyntheticPools:
+    ingredient_a: tuple[str, ...]
+    ingredient_b: tuple[str, ...]
+    cook_times: tuple[int, ...]
+    temps_c: tuple[int, ...]
+    def chance_floor(self) -> dict[str, float]: ...
+    def answer_strings(self, fact_type: str, lang: str) -> tuple[str, ...]: ...
+
+  @dataclass(frozen=True) class SyntheticDish:
+    dish_id: int
+    name: str
+    split: str
+    exposure_bucket: int
+    lang_condition: str
+    ingredient_a: str
+    amount_a: str
+    ingredient_b: str
+    amount_b: str
+    cook_time: int
+    temp_c: int
+
+  @dataclass(frozen=True) class SyntheticEvalProbe:
+    dish_id: int
     dish: str
-    lang: str        # "en" or "id"
-    fact_type: str   # "ingredient", "cook_time", or "temp_c"
+    split: str
+    exposure_bucket: int
+    lang_condition: str
+    eval_lang: str
+    fact_type: str
     prompt: str
     answer: str
 
-  @dataclass(frozen=True)
-  class CopyDataset:
-    train_examples: tuple[EncodedExample, ...]
-    eval_pairs: tuple[tuple[str, str], ...]      # (prompt, expected_answer)
-    train_targets: frozenset[str]
+  @dataclass(frozen=True) class SyntheticCorpus:
+    dishes: tuple[SyntheticDish, ...]
+    pools: SyntheticPools
+    pretrain_docs: tuple[tuple[int, str, str], ...]     # (dish_id, lang, text)
+    filler_docs: tuple[tuple[str, str], ...]            # (lang, text)
+    sft_pairs: tuple[tuple[int, str, str, str], ...]    # (dish_id, lang, prompt, answer)
+    eval_probes: dict[str, tuple[SyntheticEvalProbe, ...]]
+    template_families: dict[str, tuple[str, ...]]
+    config_hash: str
 
-  @dataclass(frozen=True)
-  class OverfitDataset:
-    train_examples: tuple[EncodedExample, ...]
-    eval_probes: tuple[EvalProbe, ...]
-    dishes: tuple[str, ...]
-    train_prompts: frozenset[str]
-
-  def encode_lm_text(text: str, tokenizer: ByteTokenizer, max_length: int) -> EncodedExample: ...
-  def encode_qa_pair(prompt: str, answer: str, tokenizer: ByteTokenizer, max_length: int) -> EncodedExample: ...
-  def make_copy_dataset(
-      tokenizer: ByteTokenizer,
+  def generate_synthetic_corpus(*, seed: int = 0) -> SyntheticCorpus: ...
+  def pack_sequences(
+      token_streams: Sequence[Sequence[int]],
       *,
-      n_train: int = 256,
-      n_eval: int = 32,
-      min_len: int = 6,
-      max_len: int = 12,
+      context_length: int,
+      eos_id: int,
+  ) -> tuple[EncodedExample, ...]: ...
+  def build_pretrain_dataset(
+      corpus: SyntheticCorpus,
+      tokenizer: Any,
+      *,
+      context_length: int = 256,
+      token_budget: int = 4_000_000,
       seed: int = 0,
-      max_length: int = 64,
-  ) -> CopyDataset: ...
-  def make_overfit_fact_dataset(
-      tokenizer: ByteTokenizer,
-      *,
-      n_dishes: int = 16,
-      seed: int = 0,
-      max_length: int = 128,
-  ) -> OverfitDataset: ...
-  def collate_batch(
-      examples: Sequence[EncodedExample],
-      *,
-      pad_id: int,
-      max_length: int | None = None,
-  ) -> tuple[torch.Tensor, torch.Tensor]: ...
+  ) -> tuple[tuple[EncodedExample, ...], dict[str, Any]]: ...
 
 Properties:
-P1 (L2, Hypothesis + L3 per-run check over generated sets): Split & template-paraphrase disjointness:
-    - In OverfitDataset: every EvalProbe.prompt is NOT in train_prompts, AND every
-      decoded QA prompt from train_examples differs from every eval probe prompt (no
-      relying on metadata alone).
-    - In CopyDataset: every eval expected_answer is NOT in train_targets, AND differs from
-      every decoded answer in train_examples; all eval answers are distinct from each other.
-P2 (L2, Hypothesis): Determinism: identical arguments (including seed) yield identical datasets.
-P3 (L2, Hypothesis): Masking, alignment, length, and padding invariants:
-    - encode_qa_pair produces len(input_ids) == len(target_ids) <= max_length;
-      first (len(encode(prompt)) - 1) targets equal -100; remaining targets equal
-      encode(answer, add_eos=True) (no -100 in answer slice); at least 1 unmasked target.
-    - encode_lm_text produces len(input_ids) == len(target_ids) <= max_length and zero -100s.
-    - collate_batch produces int64 tensors (B, L) where L == max(len(ex.input_ids)) <= max_length,
-      padded positions have input_ids == pad_id and target_ids == -100.
-P4 (L2, Hypothesis + L1 validation checks): Dish/fact coverage and validation:
-    - L2 Hypothesis: make_overfit_fact_dataset produces exactly n_dishes distinct dish names and
-      6 * n_dishes eval probes (2 langs x 3 fact_types per dish).
-    - L1 pinned checks: invalid parameters (n_dishes < 1, n_train < 1, n_eval < 1, min_len < 1,
-      max_len < min_len, max_length too small, empty prompt/answer in encode_qa_pair, empty
-      examples in collate_batch) raise ValueError.
+P1–P4: (Step 1 properties, preserved intact.)
+P5 (L3, exhaustive over all 1,600 dishes): 3-way split disjointness & coverage:
+    - 1,600 distinct dishes/names: train_sft=800, dev_seen=200, test_seen=200,
+      dev_unseen=200, test_unseen=200.
+    - pretrain_docs contains ONLY dish_ids from {train_sft, dev_seen, test_seen} (zero unseen).
+    - sft_pairs contains ONLY dish_ids from train_sft (zero seen-only, zero unseen).
+    - eval_probes[split] has 200 * 4 * 2 = 1,600 probes for every eval split.
+P6 (L3, exhaustive over all 1,200 pretraining dishes): Exposure & language condition accounting:
+    - Every bucket in {1, 2, 4, 8, 16, 32} has exactly 200 pretraining dishes.
+    - Realized occurrence count per dish in pretrain_docs == exposure_bucket (if "en"/"id")
+      or 2 * exposure_bucket (if "both"), with matching realized languages.
+P7 (L3, exhaustive): Template-family holdout disjointness & filler decontamination:
+    - Template families (pretrain, sft, dev, test) are pairwise disjoint.
+    - No eval probe prompt (or its template) appears in sft_pairs or pretrain_docs.
+    - filler_docs contains zero synthetic dish names and zero pool ingredient names.
+P8 (L3 + L2): Independence & determinism:
+    - Pairwise attribute association across the 1,600 dishes is near zero (Pearson |r| < 0.10
+      for numeric attributes; bias-corrected Cramer's V < 0.10 for all attribute pairs).
+    - Identical seed produces identical SyntheticCorpus and config_hash.
+P9 (L3 + L2): Sequence packing & exact 4M-token accounting:
+    - pack_sequences produces exact context_length sequences with zero -100 masks.
+    - build_pretrain_dataset(..., context_length=256, token_budget=4_000_000) returns
+      15,625 sequences totaling exactly 4,000,000 input tokens and 4,000,000 target tokens,
+      with realized fact_bearing_tokens + filler_tokens accounting recorded.
 """
 
 from __future__ import annotations
 
+from collections import Counter
+
+import numpy as np
 import pytest
 import torch
 from hypothesis import given, settings, strategies as st
 
 from slm.data import (
+    EXPOSURE_BUCKETS,
+    LANG_CONDITIONS,
+    SYNTHETIC_SPLITS,
     CopyDataset,
     EncodedExample,
     EvalProbe,
     OverfitDataset,
+    SyntheticCorpus,
+    build_pretrain_dataset,
     collate_batch,
     encode_lm_text,
     encode_qa_pair,
+    generate_synthetic_corpus,
     make_copy_dataset,
     make_overfit_fact_dataset,
+    pack_sequences,
 )
 from slm.tokenizer import ByteTokenizer
 
@@ -278,3 +307,186 @@ def test_p4_invalid_arguments_raise_value_error():
     ex = encode_qa_pair("abc", "def", tok, max_length=32)
     with pytest.raises(ValueError):
         collate_batch([ex], pad_id=tok.pad_id, max_length=2)
+
+
+# ---------------------------------------------------------------------------
+# P5–P9 (Step 3, Section 2 synthetic corpus & packing)
+# ---------------------------------------------------------------------------
+
+
+def test_p5_p6_p7_p8_synthetic_corpus_invariants():
+    corpus = generate_synthetic_corpus(seed=0)
+    assert isinstance(corpus, SyntheticCorpus)
+    assert corpus == generate_synthetic_corpus(seed=0)
+
+    # P5: 1,600 distinct dishes and 3-way split coverage.
+    assert len(corpus.dishes) == 1600
+    assert len({d.dish_id for d in corpus.dishes}) == 1600
+    assert len({d.name for d in corpus.dishes}) == 1600
+    by_split = Counter(d.split for d in corpus.dishes)
+    assert dict(by_split) == {
+        "train_sft": 800,
+        "dev_seen": 200,
+        "test_seen": 200,
+        "dev_unseen": 200,
+        "test_unseen": 200,
+    }
+    dish_by_id = {d.dish_id: d for d in corpus.dishes}
+
+    pretrain_ids = {did for did, _, _ in corpus.pretrain_docs}
+    assert all(dish_by_id[did].split in {"train_sft", "dev_seen", "test_seen"} for did in pretrain_ids)
+    assert not any(dish_by_id[did].split in {"dev_unseen", "test_unseen"} for did in pretrain_ids)
+
+    sft_ids = {did for did, _, _, _ in corpus.sft_pairs}
+    assert all(dish_by_id[did].split == "train_sft" for did in sft_ids)
+    assert len(sft_ids) == 800
+
+    for split_name in ("dev_seen", "test_seen", "dev_unseen", "test_unseen"):
+        probes = corpus.eval_probes[split_name]
+        assert len(probes) == 1600
+        assert all(p.split == split_name for p in probes)
+        assert all(dish_by_id[p.dish_id].split == split_name for p in probes)
+
+    # P6: Exposure buckets (200 per bucket) and exact per-dish pretraining realization counts.
+    pretrain_dishes = [d for d in corpus.dishes if d.split in {"train_sft", "dev_seen", "test_seen"}]
+    assert len(pretrain_dishes) == 1200
+    bucket_counts = Counter(d.exposure_bucket for d in pretrain_dishes)
+    assert {b: bucket_counts[b] for b in EXPOSURE_BUCKETS} == {b: 200 for b in EXPOSURE_BUCKETS}
+
+    doc_langs_by_dish: dict[int, list[str]] = {d.dish_id: [] for d in corpus.dishes}
+    for did, lang, _ in corpus.pretrain_docs:
+        doc_langs_by_dish[did].append(lang)
+
+    for d in corpus.dishes:
+        langs = doc_langs_by_dish[d.dish_id]
+        if d.split in {"dev_unseen", "test_unseen"}:
+            assert d.exposure_bucket == 0
+            assert langs == []
+        else:
+            if d.lang_condition == "both":
+                assert Counter(langs) == {"en": d.exposure_bucket, "id": d.exposure_bucket}
+            else:
+                assert Counter(langs) == {d.lang_condition: d.exposure_bucket}
+
+    # P7: Template-family holdout disjointness & filler decontamination.
+    families = corpus.template_families
+    for a, b in [
+        ("pretrain", "sft"),
+        ("pretrain", "dev"),
+        ("pretrain", "test"),
+        ("sft", "dev"),
+        ("sft", "test"),
+        ("dev", "test"),
+    ]:
+        assert set(families[a]).isdisjoint(families[b]), f"template overlap between {a} and {b}"
+
+    sft_prompts = {prompt for _, _, prompt, _ in corpus.sft_pairs}
+    pretrain_texts = {text for _, _, text in corpus.pretrain_docs}
+    for split_name, probes in corpus.eval_probes.items():
+        eval_prompts = {p.prompt for p in probes}
+        assert eval_prompts.isdisjoint(sft_prompts), f"{split_name} prompt leaked into SFT"
+        assert eval_prompts.isdisjoint(pretrain_texts)
+
+    forbidden_tokens = {d.name.lower() for d in corpus.dishes} | {
+        x.lower() for x in (*corpus.pools.ingredient_a, *corpus.pools.ingredient_b)
+    }
+    for _, ftext in corpus.filler_docs:
+        low = ftext.lower()
+        for tok_word in forbidden_tokens:
+            assert tok_word not in low, f"filler leaked entity {tok_word!r}"
+
+    # P8: Independence check across all 1,600 dishes.
+    cook_times = np.array([d.cook_time for d in corpus.dishes], dtype=np.float64)
+    temps_c = np.array([d.temp_c for d in corpus.dishes], dtype=np.float64)
+    corr = float(np.corrcoef(cook_times, temps_c)[0, 1])
+    assert abs(corr) < 0.10
+
+    def bias_corrected_cramers_v(xs: list[str | int], ys: list[str | int]) -> float:
+        x_vals = sorted(set(xs))
+        y_vals = sorted(set(ys))
+        x_idx = {v: i for i, v in enumerate(x_vals)}
+        y_idx = {v: i for i, v in enumerate(y_vals)}
+        table = np.zeros((len(x_vals), len(y_vals)), dtype=np.float64)
+        for xv, yv in zip(xs, ys):
+            table[x_idx[xv], y_idx[yv]] += 1.0
+        n = table.sum()
+        row_s = table.sum(axis=1, keepdims=True)
+        col_s = table.sum(axis=0, keepdims=True)
+        expected = (row_s @ col_s) / n
+        chi2 = float(((table - expected) ** 2 / np.maximum(expected, 1e-12)).sum())
+        phi2 = chi2 / n
+        r, c = len(x_vals), len(y_vals)
+        phi2_corr = max(0.0, phi2 - ((r - 1) * (c - 1)) / (n - 1))
+        r_corr = r - ((r - 1) ** 2) / (n - 1)
+        c_corr = c - ((c - 1) ** 2) / (n - 1)
+        return float(np.sqrt(phi2_corr / min(r_corr - 1, c_corr - 1)))
+
+    ing_a = [d.ingredient_a for d in corpus.dishes]
+    ing_b = [d.ingredient_b for d in corpus.dishes]
+    cook_list = [d.cook_time for d in corpus.dishes]
+    temp_list = [d.temp_c for d in corpus.dishes]
+    for xs, ys in [
+        (ing_a, ing_b),
+        (ing_a, cook_list),
+        (ing_a, temp_list),
+        (ing_b, cook_list),
+        (ing_b, temp_list),
+        (cook_list, temp_list),
+    ]:
+        assert bias_corrected_cramers_v(xs, ys) < 0.10
+
+    # Global language-condition balance across the 1,200 pretraining dishes (400/400/400).
+    assert Counter(d.lang_condition for d in pretrain_dishes) == {"en": 400, "id": 400, "both": 400}
+
+    with pytest.raises(ValueError):
+        generate_synthetic_corpus(seed=-1)
+    with pytest.raises(ValueError):
+        build_pretrain_dataset(None, ByteTokenizer(), context_length=16, token_budget=64)  # type: ignore[arg-type]
+
+
+@settings(derandomize=True, max_examples=5, deadline=None)
+@given(seed=st.integers(min_value=0, max_value=50))
+def test_p8_multi_seed_determinism_and_independence(seed: int):
+    c1 = generate_synthetic_corpus(seed=seed)
+    c2 = generate_synthetic_corpus(seed=seed)
+    assert c1 == c2
+    assert len(c1.config_hash) == 64
+    assert c1.config_hash == c2.config_hash
+    cook_times = np.array([d.cook_time for d in c1.dishes], dtype=np.float64)
+    temps_c = np.array([d.temp_c for d in c1.dishes], dtype=np.float64)
+    assert abs(float(np.corrcoef(cook_times, temps_c)[0, 1])) < 0.10
+
+
+@TEST_SETTINGS
+@given(
+    streams=st.lists(
+        st.lists(st.integers(min_value=0, max_value=255), min_size=1, max_size=40),
+        min_size=1,
+        max_size=12,
+    ),
+    ctx=st.integers(min_value=4, max_value=32),
+)
+def test_p9_pack_sequences_property(streams, ctx: int):
+    packed = pack_sequences(streams, context_length=ctx, eos_id=258)
+    for ex in packed:
+        assert len(ex.input_ids) == ctx
+        assert len(ex.target_ids) == ctx
+        assert all(t != -100 for t in ex.target_ids)
+    total_with_eos = sum(len(s) + (0 if s[-1] == 258 else 1) for s in streams)
+    expected_chunks = max(0, (total_with_eos - 1) // ctx)
+    assert len(packed) == expected_chunks
+
+
+def test_p9_exact_4m_token_accounting():
+    tok = ByteTokenizer()
+    corpus = generate_synthetic_corpus(seed=0)
+    packed, stats = build_pretrain_dataset(
+        corpus, tok, context_length=256, token_budget=4_000_000, seed=0
+    )
+    assert len(packed) == 15_625
+    assert sum(len(ex.input_ids) for ex in packed) == 4_000_000
+    assert sum(len(ex.target_ids) for ex in packed) == 4_000_000
+    assert stats["total_tokens"] == 4_000_000
+    assert stats["fact_bearing_tokens"] > 0
+    assert stats["filler_tokens"] > 0
+    assert stats["fact_bearing_tokens"] + stats["filler_tokens"] == 4_000_000

@@ -80,6 +80,7 @@ class TrainConfig:
     max_steps: int = 500
     warmup_steps: int = 25
     batch_size: int = 16
+    grad_accum_steps: int = 1
     seed: int = 0
 
     def __post_init__(self) -> None:
@@ -117,6 +118,7 @@ class TrainConfig:
                 f"warmup_steps must be <= max_steps ({max_steps}), got {warmup_steps}"
             )
         _require_int("batch_size", self.batch_size, lo=1)
+        _require_int("grad_accum_steps", self.grad_accum_steps, lo=1)
         _require_int("seed", self.seed, lo=0)
 
 
@@ -259,21 +261,31 @@ def train_steps(
             for group in optimizer.param_groups:
                 group["lr"] = lr
 
-            batch = next_batch()
-            x, y = collate_batch(batch, pad_id=pad_id)
-            x = x.to(device)
-            y = y.to(device)
-
             optimizer.zero_grad(set_to_none=True)
-            logits = model(x)
-            loss = compute_lm_loss(logits, y)
-            loss.backward()
+            lm_loss_sum = 0.0
+            aux_loss_sum = 0.0
+            for _ in range(train_cfg.grad_accum_steps):
+                batch = next_batch()
+                x, y = collate_batch(batch, pad_id=pad_id)
+                x = x.to(device)
+                y = y.to(device)
+
+                logits, aux_loss = model.forward_with_aux(x)
+                lm_loss = compute_lm_loss(logits, y)
+                total_loss = (lm_loss + aux_loss) / train_cfg.grad_accum_steps
+                total_loss.backward()
+
+                lm_loss_sum += float(lm_loss.item())
+                aux_loss_sum += float(aux_loss.item())
+                tokens_seen += int((y != -100).sum().item())
+
             torch.nn.utils.clip_grad_norm_(model.parameters(), train_cfg.grad_clip)
             optimizer.step()
 
-            loss_value = float(loss.item())
+            lm_loss_mean = lm_loss_sum / train_cfg.grad_accum_steps
+            aux_loss_mean = aux_loss_sum / train_cfg.grad_accum_steps
+            loss_value = lm_loss_mean + aux_loss_mean
             losses.append(loss_value)
-            tokens_seen += int((y != -100).sum().item())
 
             if log_handle is not None:
                 log_handle.write(
@@ -282,6 +294,8 @@ def train_steps(
                             "step": step,
                             "lr": lr,
                             "loss": loss_value,
+                            "lm_loss": lm_loss_mean,
+                            "aux_loss": aux_loss_mean,
                             "tokens_seen": tokens_seen,
                         }
                     )
