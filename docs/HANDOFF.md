@@ -1,4 +1,4 @@
-# Handoff / current state — 2026-12-27
+# Handoff / current state — 2026-12-28
 
 Use this to resume on another machine or in a new session.
 
@@ -6,9 +6,9 @@ Use this to resume on another machine or in a new session.
 
 - GitHub: `https://github.com/andrasat/research-slm` (private)
 - Branch: `main`
-- Latest committed state at handoff: Step 0 + Step 1 complete — `slm.config`, `slm.tokenizer`, `slm.model`, `slm.data`, `slm.train`, `scripts/overfit_test.py`, spec-first property suites hardened by falsifier + reviewer passes (`169 passed`), Step 1 L0 overfit/copy test passed 100% across seeds 0–1; no KV cache / routed FFN / C kernels yet, no data downloaded
+- Latest committed state at handoff: Step 0 + Step 1 + Step 2 (dev pilot) complete — `slm.{config,tokenizer,model,data,train,routing,quant,bench}`, freestanding `native/` C11 microkernels (`slm_kernels.{h,c}`, ASan/UBSan tests, `bench_kernels` pthread CLI), `scripts/{param_count,overfit_test,bench_cpu}.py`, spec-first suites (`202 passed`); dev-Mac pilot recorded (`dev-only`); Ryzen 5 3600 target-PC gate remains open before Step 7 run caps; no datasets downloaded
 - Clone: `gh repo clone andrasat/research-slm` (needs GitHub auth on the new machine)
-- Contents: `LICENSE` (MIT applies to project code/docs only), `.gitattributes`, `AGENTS.md`, `opencode.jsonc`, `.opencode/`, `docs/`, `pyproject.toml`, `.python-version`, `.gitignore`, `src/slm/`, `tests/`, `scripts/`. Dev env: project-local Python 3.12 venv via uv (`.venv/`, gitignored); deps pinned in `pyproject.toml`.
+- Contents: `LICENSE` (MIT applies to project code/docs only), `.gitattributes`, `AGENTS.md`, `opencode.jsonc`, `.opencode/`, `docs/`, `pyproject.toml`, `.python-version`, `.gitignore`, `src/slm/`, `tests/`, `scripts/`, `native/`. Dev env: project-local Python 3.12 venv via uv (`.venv/`, gitignored); deps pinned in `pyproject.toml`.
 
 ## Canonical documents
 
@@ -42,17 +42,18 @@ Learn the whole SLM stack by building a cooking-focused bilingual (English + Ind
 
 ## What has not started
 
-- No static KV cache, routed FFN, or C kernels yet (Step 2 is next); no Blood module yet (after Step 4).
+- No full Section-2 synthetic dataset/exposure-sweep or natural corpus/BPE tokenizer yet (Step 3 synthetic task is next; Step 4 corpus/tokenizer; optional Blood module after Step 4).
 - No datasets downloaded or licenses verified live.
-- No hardware throughput benchmarks run yet (Step 2; Ryzen target-PC run is a gate before Step 7 run caps).
+- **Mandatory Step 2 Ryzen 5 3600 target-PC benchmark gate NOT yet run** (dev-Mac pilot ran `dev-only`; target-PC run blocks Step 7 run-count caps and authoritative 100 tok/s / quantization claims, while Step 3 harness validation on dev may proceed).
 
 ## Next workflow step
 
 1. Plan §6 review — done 2026-12-27 (approved with amendments; deferred items in plan §6.8).
 2. Step 0 — done 2026-12-27: scaffold + Python 3.12 uv venv, `slm.config` (validation, param counting), example tests + spec-first property suite (`tests/spec_config.py`, P1–P7 incl. CrossHair backend), falsification pass found and fixed real validation defects (record: `docs/experiments/2026-12-27-step0-config-verification.md`).
 3. Step 1 — done 2026-12-27: `slm.tokenizer`, `slm.model`, `slm.data`, `slm.train`, `scripts/overfit_test.py`, spec-first suites (`tests/spec_{tokenizer,model,data,train}.py`) hardened by falsifier + reviewer passes (`169 passed`); Step 1 L0 overfit/copy runs hit 120/120 held-out paraphrase recall and 32/32 copy exact match on seeds 0–1 (record: `docs/experiments/2026-12-27-step1-overfit-verification.md`). `google/gemini-4-hydrogen#high` confirmed as orchestrator.
-4. Next: **Step 2 (CPU throughput pilot + early C-core kernels), spec-first** — static pre-allocated KV cache + incremental decode, gathered top-k expert matmul + dense path, int8 paths, benchmark harness (`{4,6,12}` threads, prompt lengths `{64,128,256}`, decode 100 tokens), early C-core microbenches (`native/`). Dev-Mac pilot validates harness correctness (dev-only); Ryzen target-PC run is the mandatory gate for Step 7 run caps.
-5. Continue build order: fast synthetic routing comparison → minimal licensed corpus/tokenizer (+ optional Blood taste) → dense pretrain/SFT → C core v1 → BM25 RAG → natural reduced comparison + full synthetic grid → C core completion + final speed benchmark → phase 2 designs.
+4. Step 2 (dev pilot + C kernels) — done 2026-12-27 on dev Mac: `slm.routing`, `slm.model` (`KVCache` + routed wiring + shared per-seed control init), `slm.quant` (`QuantizedRoutedFFN` + per-token `_DynamicInt8Linear`), `slm.bench`, `scripts/bench_cpu.py`, and freestanding `native/` C11 kernels + ASan/UBSan tests + `bench_kernels` (`make -C native all` clean; `202 passed`; record: `docs/experiments/2026-12-27-step2-cpu-pilot-verification.md`). **Open gate:** pull on Ryzen target PC and run `make -C native clean && make -C native all ARCH_FLAGS="-mavx2 -mfma" && .venv/bin/python scripts/bench_cpu.py --machine-label ryzen-target --output artifacts/step2_bench/ryzen_target_pilot.json` before Step 7 run caps.
+5. Next: **Step 3 (synthetic controlled bilingual task + fast routing comparison on dev), spec-first** — implement Section 2 synthetic generator/splits/templates/exposure buckets and run a fast 1-seed routing comparison (`Dense-Small` vs `Routed-Learned` vs `Routed-Hash` vs `Routed-Random` and `Dense-Large` if cheap) to validate routing code and synthetic harness (no full-grid claims; Step 3 pretraining LR grid chosen from `{3e-4, 6e-4, 1e-3, 3e-3}`).
+6. Continue build order: minimal licensed corpus/tokenizer (+ optional Blood taste) → dense pretrain/SFT → C core v1 → BM25 RAG → natural reduced comparison + full synthetic grid → C core completion + final speed benchmark → phase 2 designs.
 
 ## Open questions for planning
 

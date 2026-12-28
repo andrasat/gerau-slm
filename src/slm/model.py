@@ -1,9 +1,8 @@
-"""Step 1 dense causal Transformer LM (plan §1.2).
+"""Causal Transformer LM with static KV cache and dense/routed FFN (plan §1.2).
 
 Decoder-only causal Transformer with pre-norm RMSNorm, RoPE positions, GELU
-FFN, no biases anywhere, and tied token-embedding / LM-head weights.  Only
-dense configs (``routed_layers == ()``) are supported here; routed FFN blocks
-arrive in a later step.
+FFN (dense or routed per config), no biases anywhere, and tied token-embedding
+/ LM-head weights.  Supports incremental decoding with a static KV cache.
 
 Everything is plain PyTorch, CPU-first and Python 3.12 compatible.
 """
@@ -17,9 +16,60 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from slm.config import ModelConfig
+from slm.routing import RoutedFFN
 
 _ROPE_THETA = 10000.0
 _INT_DTYPES = (torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64)
+
+
+def _validate_positive_int(name: str, value: object) -> None:
+    """Reject bools and non-ints, then require value >= 1."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an int, got {value!r}")
+    if value < 1:
+        raise ValueError(f"{name} must be >= 1, got {value}")
+
+
+class KVCache:
+    """Fixed-size static key/value cache for incremental decoding."""
+
+    def __init__(
+        self,
+        n_layers: int,
+        batch_size: int,
+        n_heads: int,
+        max_seq_len: int,
+        head_dim: int,
+    ) -> None:
+        for name, value in (
+            ("n_layers", n_layers),
+            ("batch_size", batch_size),
+            ("n_heads", n_heads),
+            ("max_seq_len", max_seq_len),
+            ("head_dim", head_dim),
+        ):
+            _validate_positive_int(name, value)
+
+        self.n_layers = n_layers
+        self.batch_size = batch_size
+        self.n_heads = n_heads
+        self.max_seq_len = max_seq_len
+        self.head_dim = head_dim
+        self.seq_len = 0
+
+        shape = (n_layers, batch_size, n_heads, max_seq_len, head_dim)
+        self.k_cache = torch.zeros(shape, dtype=torch.float32)
+        self.v_cache = torch.zeros(shape, dtype=torch.float32)
+
+    @property
+    def kv_bytes(self) -> int:
+        return (
+            self.k_cache.numel() * self.k_cache.element_size()
+            + self.v_cache.numel() * self.v_cache.element_size()
+        )
+
+    def reset(self) -> None:
+        self.seq_len = 0
 
 
 class RMSNorm(nn.Module):
@@ -66,13 +116,33 @@ class CausalSelfAttention(nn.Module):
         self.register_buffer("rope_cos", angles.cos(), persistent=False)
         self.register_buffer("rope_sin", angles.sin(), persistent=False)
 
-    def _apply_rope(self, x: torch.Tensor, seq_len: int) -> torch.Tensor:
-        # x: (B, H, T, head_dim); positions always start at 0.
-        cos = self.rope_cos[:seq_len][None, None, :, :].to(dtype=x.dtype, device=x.device)
-        sin = self.rope_sin[:seq_len][None, None, :, :].to(dtype=x.dtype, device=x.device)
+    def _apply_rope(
+        self, x: torch.Tensor, seq_len: int, start_pos: int = 0
+    ) -> torch.Tensor:
+        # x: (B, H, T, head_dim); positions are start_pos .. start_pos + seq_len - 1.
+        cos = (
+            self.rope_cos[start_pos : start_pos + seq_len][None, None, :, :]
+            .to(dtype=x.dtype, device=x.device)
+        )
+        sin = (
+            self.rope_sin[start_pos : start_pos + seq_len][None, None, :, :]
+            .to(dtype=x.dtype, device=x.device)
+        )
+        # Ensure the position slice matched the sequence length.
+        if cos.shape[2] != seq_len:
+            raise ValueError(
+                f"RoPE positions [{start_pos}, {start_pos + seq_len}) out of range"
+            )
         return x * cos + _rotate_half(x) * sin
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        kv_cache: KVCache | None = None,
+        layer_idx: int = 0,
+        start_pos: int = 0,
+    ) -> torch.Tensor:
         B, T, d_model = x.shape
         hd = self.head_dim
         nh = self.n_heads
@@ -81,20 +151,39 @@ class CausalSelfAttention(nn.Module):
         k = self.wk(x).view(B, T, nh, hd).transpose(1, 2)
         v = self.wv(x).view(B, T, nh, hd).transpose(1, 2)
 
-        q = self._apply_rope(q, T)
-        k = self._apply_rope(k, T)
+        q = self._apply_rope(q, T, start_pos)
+        k = self._apply_rope(k, T, start_pos)
 
-        scores = (q @ k.transpose(-2, -1)) / math.sqrt(hd)
-        # Explicit causal mask: position i may only attend to positions <= i.
-        mask = torch.triu(
-            torch.ones(T, T, dtype=torch.bool, device=x.device),
-            diagonal=1,
-        )
-        scores = scores.masked_fill(mask, float("-inf"))
+        if kv_cache is None:
+            scores = (q @ k.transpose(-2, -1)) / math.sqrt(hd)
+            # Explicit causal mask: position i may only attend to positions <= i.
+            mask = torch.triu(
+                torch.ones(T, T, dtype=torch.bool, device=x.device),
+                diagonal=1,
+            )
+            scores = scores.masked_fill(mask, float("-inf"))
+            attn = F.softmax(scores, dim=-1)
+            attn = self.dropout(attn)
+            out = attn @ v  # (B, H, T, hd)
+        else:
+            total_len = start_pos + T
+            kv_cache.k_cache[layer_idx, :, :, start_pos:total_len, :] = k
+            kv_cache.v_cache[layer_idx, :, :, start_pos:total_len, :] = v
+            k_all = kv_cache.k_cache[layer_idx, :, :, :total_len, :]
+            v_all = kv_cache.v_cache[layer_idx, :, :, :total_len, :]
 
-        attn = F.softmax(scores, dim=-1)
-        attn = self.dropout(attn)
-        out = attn @ v  # (B, H, T, hd)
+            scores = (q @ k_all.transpose(-2, -1)) / math.sqrt(hd)
+            if T > 1:
+                # Query positions start_pos..start_pos+T-1 may only attend to
+                # key positions <= their own absolute position.
+                q_pos = torch.arange(start_pos, total_len, device=x.device)
+                k_pos = torch.arange(total_len, device=x.device)
+                mask = k_pos.unsqueeze(0) > q_pos.unsqueeze(1)
+                scores = scores.masked_fill(mask, float("-inf"))
+            attn = F.softmax(scores, dim=-1)
+            attn = self.dropout(attn)
+            out = attn @ v_all  # (B, H, T, hd)
+
         out = out.transpose(1, 2).contiguous().view(B, T, d_model)
         return self.wo(out)
 
@@ -113,40 +202,106 @@ class DenseFFN(nn.Module):
 
 
 class TransformerBlock(nn.Module):
-    """Pre-norm residual block: attention then dense FFN."""
+    """Pre-norm residual block: attention then dense or routed FFN."""
 
-    def __init__(self, config: ModelConfig) -> None:
+    def __init__(
+        self,
+        config: ModelConfig,
+        layer_idx: int = 0,
+        *,
+        router_salt: int = 0,
+        router_seed: int = 0,
+    ) -> None:
         super().__init__()
+        self.layer_idx = layer_idx
         self.norm1 = RMSNorm(config.d_model)
         self.attn = CausalSelfAttention(config)
         self.norm2 = RMSNorm(config.d_model)
-        self.ffn = DenseFFN(config)
+        if layer_idx in config.routed_layers:
+            self.ffn: nn.Module = RoutedFFN(
+                config.d_model,
+                config.expert_hidden,
+                config.n_experts,
+                config.top_k,
+                router_type=config.router_type,
+                salt=router_salt + layer_idx * 1009,
+                seed=router_seed + layer_idx,
+            )
+        else:
+            self.ffn = DenseFFN(config)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = x + self.attn(self.norm1(x))
-        x = x + self.ffn(self.norm2(x))
-        return x
+    def forward_with_aux(
+        self,
+        x: torch.Tensor,
+        *,
+        token_ids: torch.Tensor | None = None,
+        kv_cache: KVCache | None = None,
+        layer_idx: int = 0,
+        start_pos: int = 0,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        x = x + self.attn(
+            self.norm1(x),
+            kv_cache=kv_cache,
+            layer_idx=layer_idx,
+            start_pos=start_pos,
+        )
+        h = self.norm2(x)
+        if isinstance(self.ffn, RoutedFFN):
+            ffn_out, aux_loss, _ = self.ffn(h, token_ids)
+        else:
+            ffn_out = self.ffn(h)
+            aux_loss = torch.zeros((), dtype=torch.float32, device=x.device)
+        x = x + ffn_out
+        return x, aux_loss
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        token_ids: torch.Tensor | None = None,
+        kv_cache: KVCache | None = None,
+        layer_idx: int = 0,
+        start_pos: int = 0,
+    ) -> torch.Tensor:
+        out, _ = self.forward_with_aux(
+            x,
+            token_ids=token_ids,
+            kv_cache=kv_cache,
+            layer_idx=layer_idx,
+            start_pos=start_pos,
+        )
+        return out
 
 
 class TransformerLM(nn.Module):
     """Decoder-only causal LM with tied embedding / output head."""
 
-    def __init__(self, config: ModelConfig) -> None:
+    def __init__(
+        self,
+        config: ModelConfig,
+        *,
+        router_salt: int = 0,
+        router_seed: int = 0,
+    ) -> None:
         super().__init__()
-        if config.routed_layers != ():
-            raise ValueError(
-                "TransformerLM supports dense configs only; "
-                f"routed_layers must be empty, got {config.routed_layers!r}"
-            )
         if config.head_dim % 2 != 0:
             raise ValueError(
                 f"RoPE requires even head_dim, got {config.head_dim}"
             )
+        self._init_rng_state = torch.random.get_rng_state()
         self.config = config
 
         self.tok_emb = nn.Embedding(config.vocab_size, config.d_model)
         self.blocks = nn.ModuleList(
-            [TransformerBlock(config) for _ in range(config.n_layers)]
+            [
+                TransformerBlock(
+                    config,
+                    i,
+                    router_salt=router_salt,
+                    router_seed=router_seed,
+                )
+                for i in range(config.n_layers)
+            ]
         )
         self.norm_f = RMSNorm(config.d_model)
         self.lm_head = nn.Linear(config.d_model, config.vocab_size, bias=False)
@@ -157,17 +312,34 @@ class TransformerLM(nn.Module):
         self._init_weights()
 
     def _init_weights(self) -> None:
+        # Start from the same RNG state for every router type so shared trunk
+        # and expert weights match bit-for-bit across routed controls (§1.3).
+        torch.random.set_rng_state(self._init_rng_state)
         std = 0.02
         residual_std = std / math.sqrt(2 * self.config.n_layers)
         for name, param in self.named_parameters():
-            if name.endswith(("wq.weight", "wk.weight", "wv.weight", "w_up.weight")):
-                nn.init.normal_(param, mean=0.0, std=std)
-            elif name.endswith(("wo.weight", "w_down.weight")):
+            # Learned router gates consume RNG in a second pass; skipping them
+            # here keeps the shared-parameter draw order router-independent.
+            if name.endswith("router.gate.weight"):
+                continue
+            if name.endswith(("wo.weight", "w_down.weight")) or name.endswith("ffn.w_down"):
                 nn.init.normal_(param, mean=0.0, std=residual_std)
+            elif (
+                name.endswith(("wq.weight", "wk.weight", "wv.weight", "w_up.weight"))
+                or name.endswith("ffn.w_up")
+            ):
+                nn.init.normal_(param, mean=0.0, std=std)
+            elif (
+                name.endswith("norm1.weight")
+                or name.endswith("norm2.weight")
+                or name == "norm_f.weight"
+            ):
+                nn.init.ones_(param)
             elif param.ndim >= 2:
                 nn.init.normal_(param, mean=0.0, std=std)
-            elif name.endswith("norm1.weight") or name.endswith("norm2.weight") or name == "norm_f.weight":
-                nn.init.ones_(param)
+        for name, param in self.named_parameters():
+            if name.endswith("router.gate.weight"):
+                nn.init.normal_(param, mean=0.0, std=std)
 
     def _validate_input_ids(self, input_ids: torch.Tensor) -> None:
         if not isinstance(input_ids, torch.Tensor):
@@ -191,15 +363,96 @@ class TransformerLM(nn.Module):
                     f"token IDs must lie in [0, {self.config.vocab_size}), got range [{lo}, {hi}]"
                 )
 
-    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+    def forward_with_aux(
+        self, input_ids: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         self._validate_input_ids(input_ids)
         ids = input_ids.long() if input_ids.dtype != torch.long else input_ids
         x = self.tok_emb(ids)
-        for block in self.blocks:
-            x = block(x)
+        total_aux = torch.zeros((), dtype=torch.float32, device=x.device)
+        for i, block in enumerate(self.blocks):
+            x, aux = block.forward_with_aux(x, token_ids=ids, layer_idx=i)
+            total_aux = total_aux + aux
         x = self.norm_f(x)
         logits = self.lm_head(x)
+        return logits.float(), total_aux
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        logits, _ = self.forward_with_aux(input_ids)
+        return logits
+
+    def allocate_kv_cache(self, batch_size: int = 1) -> KVCache:
+        return KVCache(
+            self.config.n_layers,
+            batch_size,
+            self.config.n_heads,
+            self.config.context_length,
+            self.config.head_dim,
+        )
+
+    def forward_with_cache(
+        self, input_ids: torch.Tensor, kv_cache: KVCache
+    ) -> torch.Tensor:
+        if not isinstance(kv_cache, KVCache):
+            raise ValueError(
+                f"kv_cache must be a KVCache, got {type(kv_cache).__name__}"
+            )
+        if (
+            kv_cache.n_layers != self.config.n_layers
+            or kv_cache.n_heads != self.config.n_heads
+            or kv_cache.head_dim != self.config.head_dim
+            or kv_cache.max_seq_len != self.config.context_length
+        ):
+            raise ValueError("kv_cache geometry does not match model config")
+
+        self._validate_input_ids(input_ids)
+        if input_ids.shape[0] != kv_cache.batch_size:
+            raise ValueError(
+                f"batch size {input_ids.shape[0]} does not match "
+                f"kv_cache.batch_size {kv_cache.batch_size}"
+            )
+
+        start_pos = kv_cache.seq_len
+        if (
+            isinstance(start_pos, bool)
+            or not isinstance(start_pos, int)
+            or not 0 <= start_pos <= kv_cache.max_seq_len
+        ):
+            raise ValueError(f"invalid kv_cache.seq_len {start_pos!r}")
+        T = input_ids.shape[1]
+        if start_pos + T > self.config.context_length:
+            raise ValueError(
+                f"sequence length {start_pos} + {T} exceeds "
+                f"context_length {self.config.context_length}"
+            )
+
+        ids = input_ids.long() if input_ids.dtype != torch.long else input_ids
+        x = self.tok_emb(ids)
+        for i, block in enumerate(self.blocks):
+            x, _ = block.forward_with_aux(
+                x,
+                token_ids=ids,
+                kv_cache=kv_cache,
+                layer_idx=i,
+                start_pos=start_pos,
+            )
+        x = self.norm_f(x)
+        logits = self.lm_head(x)
+        kv_cache.seq_len = start_pos + T
         return logits.float()
+
+    @staticmethod
+    def _next_token(
+        logits: torch.Tensor,
+        temperature: float,
+        generator: torch.Generator | None,
+    ) -> torch.Tensor:
+        if temperature == 0.0:
+            return logits.argmax(dim=-1, keepdim=True)
+        logits64 = logits.double()
+        scaled = (logits64 - logits64.max(dim=-1, keepdim=True).values) / float(temperature)
+        probs = F.softmax(scaled, dim=-1)
+        return torch.multinomial(probs, num_samples=1, generator=generator)
 
     @torch.no_grad()
     def generate(
@@ -210,35 +463,51 @@ class TransformerLM(nn.Module):
         temperature: float = 0.0,
         eos_id: int | None = None,
         generator: torch.Generator | None = None,
+        use_cache: bool = False,
     ) -> torch.Tensor:
         if isinstance(max_new_tokens, bool) or not isinstance(max_new_tokens, int) or max_new_tokens < 0:
             raise ValueError(f"max_new_tokens must be an int >= 0, got {max_new_tokens!r}")
-        if (
-            isinstance(temperature, bool)
-            or not isinstance(temperature, (int, float))
-            or not math.isfinite(float(temperature))
-            or not (temperature >= 0.0)
-        ):
-            raise ValueError(f"temperature must be a finite real number >= 0, got {temperature!r}")
+        temp_error = f"temperature must be a finite real number >= 0, got {temperature!r}"
+        if isinstance(temperature, bool) or not isinstance(temperature, (int, float)):
+            raise ValueError(temp_error)
+        try:
+            temp_value = float(temperature)
+        except OverflowError:
+            raise ValueError(temp_error) from None
+        if not math.isfinite(temp_value) or not (temperature >= 0.0):
+            raise ValueError(temp_error)
 
         self._validate_input_ids(input_ids)
         out = input_ids.long().clone()
         if max_new_tokens == 0:
             return out
 
+        if use_cache:
+            T = out.shape[1]
+            if T + max_new_tokens > self.config.context_length:
+                raise ValueError(
+                    "use_cache=True requires T + max_new_tokens <= context_length "
+                    f"({T} + {max_new_tokens} > {self.config.context_length})"
+                )
+            kv_cache = self.allocate_kv_cache(batch_size=out.shape[0])
+            logits = self.forward_with_cache(out, kv_cache)[:, -1, :]
+            finished = torch.zeros(out.shape[0], dtype=torch.bool, device=out.device)
+            for step in range(max_new_tokens):
+                next_ids = self._next_token(logits, temperature, generator)
+                out = torch.cat((out, next_ids), dim=1)
+                if eos_id is not None:
+                    finished |= next_ids.squeeze(-1) == eos_id
+                    if bool(finished.all()):
+                        break
+                if step + 1 < max_new_tokens:
+                    logits = self.forward_with_cache(next_ids, kv_cache)[:, -1, :]
+            return out
+
         finished = torch.zeros(input_ids.shape[0], dtype=torch.bool, device=input_ids.device)
         for _ in range(max_new_tokens):
             window = out[:, -self.config.context_length :]
             logits = self.forward(window)[:, -1, :]  # (B, vocab), float32
-
-            if temperature == 0.0:
-                next_ids = logits.argmax(dim=-1, keepdim=True)
-            else:
-                logits64 = logits.double()
-                scaled = (logits64 - logits64.max(dim=-1, keepdim=True).values) / float(temperature)
-                probs = F.softmax(scaled, dim=-1)
-                next_ids = torch.multinomial(probs, num_samples=1, generator=generator)
-
+            next_ids = self._next_token(logits, temperature, generator)
             out = torch.cat((out, next_ids), dim=1)
 
             if eos_id is not None:

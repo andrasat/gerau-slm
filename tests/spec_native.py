@@ -1,0 +1,389 @@
+"""SPEC — native C inference kernels (`native/core/slm_kernels.{h,c}`)
+Verification levels per plan §1.7 & §1.8.
+
+Checks differential parity (L2) between the freestanding C11 kernels and the
+PyTorch reference implementations via ctypes against `native/build/libslm_kernels`.
+
+C ABI required (`native/core/slm_kernels.h`):
+  void slm_rms_norm_f32(float *out, const float *x, const float *weight, int dim, float eps);
+  void slm_rope_apply_f32(float *vec, int n_heads, int head_dim, int pos, float theta);
+  void slm_quantize_row_i8(int8_t *x_q, float *x_scale, const float *x, int dim);
+  void slm_matvec_f32(float *out, const float *W, const float *x, int out_dim, int in_dim);
+  void slm_matvec_i8(float *out, const int8_t *W_q, const float *w_scale, const int8_t *x_q, float x_scale, int out_dim, int in_dim);
+  void slm_dense_ffn_f32(float *out, const float *x, const float *w_up, const float *w_down, float *scratch, int d_model, int ffn_hidden);
+  void slm_dense_ffn_i8(float *out, const float *x, const int8_t *w_up_q, const float *w_up_scale, const int8_t *w_down_q, const float *w_down_scale, float *scratch_f32, int8_t *scratch_i8, int d_model, int ffn_hidden);
+  void slm_routed_ffn_f32(float *out, const float *x, const float *w_router, const float *w_up, const float *w_down, float *scratch, int d_model, int expert_hidden, int n_experts, int top_k, int32_t *out_indices, float *out_gates);
+  void slm_routed_ffn_i8(float *out, const float *x, const float *w_router, const int8_t *w_up_q, const float *w_up_scale, const int8_t *w_down_q, const float *w_down_scale, float *scratch_f32, int8_t *scratch_i8, int d_model, int expert_hidden, int n_experts, int top_k, int32_t *out_indices, float *out_gates);
+  void slm_decode_step_dense_f32(float *x_inout, float *kv_k, float *kv_v, const float *norm1_w, const float *wq, const float *wk, const float *wv, const float *wo, const float *norm2_w, const float *w_up, const float *w_down, float *scratch, int d_model, int n_heads, int head_dim, int ffn_hidden, int max_seq_len, int pos, float rms_eps, float rope_theta);
+
+Properties:
+P1 (L2, Hypothesis): C `slm_rms_norm_f32` == PyTorch `RMSNorm` within atol=1e-5.
+P2 (L2, Hypothesis): C `slm_rope_apply_f32` == PyTorch `_apply_rope` at position `pos` within atol=1e-5.
+P3 (L2, Hypothesis): C `slm_dense_ffn_f32` == PyTorch `DenseFFN` within atol=1e-4;
+    `slm_dense_ffn_i8` agrees with fp32 within bounded quantization error (rel_err < 0.10).
+P4 (L2, Hypothesis): C `slm_routed_ffn_f32` == PyTorch `RoutedFFN(router_type="learned")`
+    for distinct router logits (matching selected expert indices, gates, and output within atol=1e-4);
+    `slm_routed_ffn_i8` matches indices/gates identically and output within rel_err < 0.15.
+P5 (L2, Hypothesis): C `slm_decode_step_dense_f32` over sequential positions `0..T-1`
+    matches PyTorch 1-block `TransformerBlock` forward output within atol=1e-4.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+from hypothesis import given, settings, strategies as st
+
+from slm.config import ModelConfig
+from slm.model import RMSNorm, TransformerBlock
+from slm.quant import QuantizedRoutedFFN
+from slm.routing import RoutedFFN
+
+TEST_SETTINGS = settings(derandomize=True, max_examples=15, deadline=None)
+
+_NATIVE_DIR = Path(__file__).resolve().parent.parent / "native"
+_LIB_EXT = ".dylib" if sys.platform == "darwin" else ".so"
+_LIB_PATH = _NATIVE_DIR / "build" / f"libslm_kernels{_LIB_EXT}"
+
+
+def _load_lib():
+    # Always invoke make so stale binaries cannot mask edits to C sources/headers.
+    subprocess.run(["make", "-C", str(_NATIVE_DIR), "lib"], check=True)
+    lib = ctypes.CDLL(str(_LIB_PATH))
+
+    f32_p = ctypes.POINTER(ctypes.c_float)
+    i8_p = ctypes.POINTER(ctypes.c_int8)
+    i32_p = ctypes.POINTER(ctypes.c_int32)
+
+    lib.slm_rms_norm_f32.argtypes = [f32_p, f32_p, f32_p, ctypes.c_int, ctypes.c_float]
+    lib.slm_rope_apply_f32.argtypes = [f32_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_float]
+    lib.slm_quantize_row_i8.argtypes = [i8_p, f32_p, f32_p, ctypes.c_int]
+    lib.slm_matvec_f32.argtypes = [f32_p, f32_p, f32_p, ctypes.c_int, ctypes.c_int]
+    lib.slm_matvec_i8.argtypes = [f32_p, i8_p, f32_p, i8_p, ctypes.c_float, ctypes.c_int, ctypes.c_int]
+    lib.slm_dense_ffn_f32.argtypes = [f32_p, f32_p, f32_p, f32_p, f32_p, ctypes.c_int, ctypes.c_int]
+    lib.slm_dense_ffn_i8.argtypes = [
+        f32_p, f32_p, i8_p, f32_p, i8_p, f32_p, f32_p, i8_p, ctypes.c_int, ctypes.c_int
+    ]
+    lib.slm_routed_ffn_f32.argtypes = [
+        f32_p, f32_p, f32_p, f32_p, f32_p, f32_p,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, i32_p, f32_p,
+    ]
+    lib.slm_routed_ffn_i8.argtypes = [
+        f32_p, f32_p, f32_p, i8_p, f32_p, i8_p, f32_p, f32_p, i8_p,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, i32_p, f32_p,
+    ]
+    lib.slm_decode_step_dense_f32.argtypes = [
+        f32_p, f32_p, f32_p,
+        f32_p, f32_p, f32_p, f32_p, f32_p,
+        f32_p, f32_p, f32_p, f32_p,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_float, ctypes.c_float,
+    ]
+    return lib
+
+
+def _f32_ptr(arr: np.ndarray):
+    return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+
+
+def _i8_ptr(arr: np.ndarray):
+    return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int8))
+
+
+def _i32_ptr(arr: np.ndarray):
+    return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+
+
+def _sym_quantize(w: torch.Tensor) -> tuple[np.ndarray, np.ndarray]:
+    scale = w.abs().amax(dim=-1).clamp(min=1e-8) / 127.0
+    q = torch.round(w / scale.unsqueeze(-1)).clamp(-127, 127).to(torch.int8)
+    return np.ascontiguousarray(q.numpy()), np.ascontiguousarray(scale.float().numpy())
+
+
+@pytest.fixture(scope="module")
+def clib():
+    return _load_lib()
+
+
+@TEST_SETTINGS
+@given(dim=st.sampled_from([8, 32, 64, 256]), seed=st.integers(0, 1000))
+def test_p1_rms_norm_parity(clib, dim: int, seed: int):
+    torch.manual_seed(seed)
+    norm = RMSNorm(dim, eps=1e-6)
+    with torch.no_grad():
+        norm.weight.copy_(torch.randn(dim))
+        x = torch.randn(dim)
+        ref = norm(x).numpy()
+
+    out = np.zeros(dim, dtype=np.float32)
+    x_np = np.ascontiguousarray(x.numpy())
+    w_np = np.ascontiguousarray(norm.weight.detach().numpy())
+    clib.slm_rms_norm_f32(_f32_ptr(out), _f32_ptr(x_np), _f32_ptr(w_np), dim, ctypes.c_float(1e-6))
+    assert np.allclose(out, ref, atol=1e-5)
+
+
+@TEST_SETTINGS
+@given(
+    n_heads=st.sampled_from([1, 2, 8]),
+    head_dim=st.sampled_from([4, 8, 32]),
+    pos=st.integers(0, 31),
+    seed=st.integers(0, 1000),
+)
+def test_p2_rope_parity(clib, n_heads: int, head_dim: int, pos: int, seed: int):
+    cfg = ModelConfig(
+        n_layers=1,
+        ffn_hidden=32,
+        vocab_size=32,
+        context_length=32,
+        d_model=n_heads * head_dim,
+        n_heads=n_heads,
+        head_dim=head_dim,
+    )
+    torch.manual_seed(seed)
+    block = TransformerBlock(cfg)
+    x_seq = torch.randn(1, n_heads, pos + 1, head_dim)
+    with torch.no_grad():
+        ref = block.attn._apply_rope(x_seq, pos + 1)[0, :, pos, :].numpy()
+
+    vec = np.ascontiguousarray(x_seq[0, :, pos, :].numpy().copy())
+    clib.slm_rope_apply_f32(_f32_ptr(vec), n_heads, head_dim, pos, ctypes.c_float(10000.0))
+    assert np.allclose(vec, ref, atol=1e-5)
+
+
+@TEST_SETTINGS
+@given(
+    d_model=st.sampled_from([16, 64, 256]),
+    ffn_hidden=st.sampled_from([32, 128]),
+    seed=st.integers(0, 1000),
+)
+def test_p3_dense_ffn_f32_and_i8_parity(clib, d_model: int, ffn_hidden: int, seed: int):
+    cfg = ModelConfig(
+        n_layers=1, ffn_hidden=ffn_hidden, vocab_size=32, context_length=8, d_model=d_model, n_heads=2, head_dim=d_model // 2
+    )
+    torch.manual_seed(seed)
+    block = TransformerBlock(cfg)
+    x = torch.randn(d_model)
+    with torch.no_grad():
+        ref = block.ffn(x.unsqueeze(0)).squeeze(0).numpy()
+
+    w_up = np.ascontiguousarray(block.ffn.w_up.weight.detach().numpy())
+    w_down = np.ascontiguousarray(block.ffn.w_down.weight.detach().numpy())
+    x_np = np.ascontiguousarray(x.numpy())
+    out = np.zeros(d_model, dtype=np.float32)
+    scratch = np.zeros(ffn_hidden, dtype=np.float32)
+    clib.slm_dense_ffn_f32(
+        _f32_ptr(out), _f32_ptr(x_np), _f32_ptr(w_up), _f32_ptr(w_down), _f32_ptr(scratch), d_model, ffn_hidden
+    )
+    assert np.allclose(out, ref, atol=1e-4)
+
+    w_up_q, w_up_s = _sym_quantize(block.ffn.w_up.weight.detach())
+    w_down_q, w_down_s = _sym_quantize(block.ffn.w_down.weight.detach())
+    out_i8 = np.zeros(d_model, dtype=np.float32)
+    scratch_f32 = np.zeros(ffn_hidden, dtype=np.float32)
+    scratch_i8 = np.zeros(max(d_model, ffn_hidden), dtype=np.int8)
+    clib.slm_dense_ffn_i8(
+        _f32_ptr(out_i8), _f32_ptr(x_np),
+        _i8_ptr(w_up_q), _f32_ptr(w_up_s),
+        _i8_ptr(w_down_q), _f32_ptr(w_down_s),
+        _f32_ptr(scratch_f32), _i8_ptr(scratch_i8),
+        d_model, ffn_hidden,
+    )
+    rel_err = np.linalg.norm(out_i8 - ref) / max(1e-6, float(np.linalg.norm(ref)))
+    assert rel_err < 0.10
+
+
+def test_p3_quantize_row_half_to_even_matches_pytorch(clib):
+    """Regression for falsifier F3: C nearbyintf matches torch.round (half-to-even)."""
+    x = torch.tensor([127.0, 62.5, -62.5, 0.0, 1.5], dtype=torch.float32)
+    scale_ref = x.abs().amax().clamp(min=1e-8) / 127.0
+    q_ref = torch.round(x / scale_ref).clamp(-127, 127).to(torch.int8).numpy()
+
+    x_np = np.ascontiguousarray(x.numpy())
+    q_c = np.zeros(len(x), dtype=np.int8)
+    scale_c = ctypes.c_float(0.0)
+    clib.slm_quantize_row_i8(_i8_ptr(q_c), ctypes.byref(scale_c), _f32_ptr(x_np), len(x))
+    assert scale_c.value == pytest.approx(float(scale_ref.item()), rel=1e-6)
+    assert np.array_equal(q_c, q_ref)
+
+
+@TEST_SETTINGS
+@given(
+    out_dim=st.sampled_from([8, 32]),
+    in_dim=st.sampled_from([8, 32]),
+    seed=st.integers(0, 1000),
+)
+def test_p3_matvec_f32_and_i8_parity(clib, out_dim: int, in_dim: int, seed: int):
+    torch.manual_seed(seed)
+    w = torch.randn(out_dim, in_dim)
+    x = torch.randn(in_dim)
+    ref = (w @ x).numpy()
+
+    w_np = np.ascontiguousarray(w.numpy())
+    x_np = np.ascontiguousarray(x.numpy())
+    out = np.zeros(out_dim, dtype=np.float32)
+    clib.slm_matvec_f32(_f32_ptr(out), _f32_ptr(w_np), _f32_ptr(x_np), out_dim, in_dim)
+    assert np.allclose(out, ref, atol=1e-5)
+
+    w_q, w_s = _sym_quantize(w)
+    x_q = np.zeros(in_dim, dtype=np.int8)
+    x_s = ctypes.c_float(0.0)
+    clib.slm_quantize_row_i8(_i8_ptr(x_q), ctypes.byref(x_s), _f32_ptr(x_np), in_dim)
+    out_i8 = np.zeros(out_dim, dtype=np.float32)
+    clib.slm_matvec_i8(_f32_ptr(out_i8), _i8_ptr(w_q), _f32_ptr(w_s), _i8_ptr(x_q), x_s, out_dim, in_dim)
+    rel_err = np.linalg.norm(out_i8 - ref) / max(1e-6, float(np.linalg.norm(ref)))
+    assert rel_err < 0.10
+
+
+@TEST_SETTINGS
+@given(
+    d_model=st.sampled_from([16, 64]),
+    expert_hidden=st.sampled_from([16, 32]),
+    n_experts=st.integers(3, 5),
+    top_k=st.sampled_from([2, 3]),
+    seed=st.integers(0, 1000),
+)
+def test_p4_routed_ffn_f32_and_i8_parity(
+    clib, d_model: int, expert_hidden: int, n_experts: int, top_k: int, seed: int
+):
+    top_k = min(top_k, n_experts)
+    torch.manual_seed(seed)
+    ffn = RoutedFFN(d_model, expert_hidden, n_experts, top_k, router_type="learned")
+    x = torch.randn(d_model)
+    with torch.no_grad():
+        ref_t, _, meta = ffn(x.view(1, 1, d_model))
+        ref = ref_t.view(-1).numpy()
+        ref_idx = meta["indices"][0].numpy().astype(np.int32)
+        ref_gates = meta["gates"][0].numpy()
+
+    w_r = np.ascontiguousarray(ffn.router.gate.weight.detach().numpy())
+    w_up = np.ascontiguousarray(ffn.w_up.detach().numpy())
+    w_down = np.ascontiguousarray(ffn.w_down.detach().numpy())
+    x_np = np.ascontiguousarray(x.numpy())
+    out = np.zeros(d_model, dtype=np.float32)
+    scratch = np.zeros(n_experts + expert_hidden + d_model, dtype=np.float32)
+    c_idx = np.zeros(top_k, dtype=np.int32)
+    c_gates = np.zeros(top_k, dtype=np.float32)
+
+    clib.slm_routed_ffn_f32(
+        _f32_ptr(out), _f32_ptr(x_np), _f32_ptr(w_r), _f32_ptr(w_up), _f32_ptr(w_down),
+        _f32_ptr(scratch), d_model, expert_hidden, n_experts, top_k,
+        _i32_ptr(c_idx), _f32_ptr(c_gates),
+    )
+    assert np.array_equal(c_idx, ref_idx)
+    assert np.allclose(c_gates, ref_gates, atol=1e-5)
+    assert np.allclose(out, ref, atol=1e-4)
+
+    q_ffn = QuantizedRoutedFFN.from_routed_ffn(ffn)
+    w_up_q = np.ascontiguousarray(q_ffn.w_up_q.numpy())
+    w_up_s = np.ascontiguousarray(q_ffn.w_up_scale.numpy())
+    w_down_q = np.ascontiguousarray(q_ffn.w_down_q.numpy())
+    w_down_s = np.ascontiguousarray(q_ffn.w_down_scale.numpy())
+    out_i8 = np.zeros(d_model, dtype=np.float32)
+    scratch_f32 = np.zeros(n_experts + expert_hidden + d_model, dtype=np.float32)
+    scratch_i8 = np.zeros(max(d_model, expert_hidden), dtype=np.int8)
+    c_idx2 = np.zeros(top_k, dtype=np.int32)
+    c_gates2 = np.zeros(top_k, dtype=np.float32)
+
+    clib.slm_routed_ffn_i8(
+        _f32_ptr(out_i8), _f32_ptr(x_np), _f32_ptr(w_r),
+        _i8_ptr(w_up_q), _f32_ptr(w_up_s),
+        _i8_ptr(w_down_q), _f32_ptr(w_down_s),
+        _f32_ptr(scratch_f32), _i8_ptr(scratch_i8),
+        d_model, expert_hidden, n_experts, top_k,
+        _i32_ptr(c_idx2), _f32_ptr(c_gates2),
+    )
+    assert np.array_equal(c_idx2, ref_idx)
+    assert np.allclose(c_gates2, ref_gates, atol=1e-5)
+    rel_err = np.linalg.norm(out_i8 - ref) / max(1e-6, float(np.linalg.norm(ref)))
+    assert rel_err < 0.15
+
+
+def test_p4_routed_extreme_logits_c_matches_pytorch(clib):
+    """Regression for reviewer M2: extreme logit ordering and positive gates."""
+    d_model, expert_hidden, n_experts, top_k = 2, 2, 3, 2
+    torch.manual_seed(0)
+    ffn = RoutedFFN(d_model, expert_hidden, n_experts, top_k, router_type="learned")
+    with torch.no_grad():
+        ffn.router.gate.weight.copy_(torch.tensor([[200.0, 0.0], [0.0, 0.0], [50.0, 0.0]]))
+    x = torch.tensor([1.0, 0.0], dtype=torch.float32)
+    with torch.no_grad():
+        ref_t, _, meta = ffn(x.view(1, 1, d_model))
+        ref_idx = meta["indices"][0].numpy().astype(np.int32)
+        ref_gates = meta["gates"][0].numpy()
+
+    w_r = np.ascontiguousarray(ffn.router.gate.weight.detach().numpy())
+    w_up = np.ascontiguousarray(ffn.w_up.detach().numpy())
+    w_down = np.ascontiguousarray(ffn.w_down.detach().numpy())
+    x_np = np.ascontiguousarray(x.numpy())
+    out = np.zeros(d_model, dtype=np.float32)
+    scratch = np.zeros(n_experts + expert_hidden + d_model, dtype=np.float32)
+    c_idx = np.zeros(top_k, dtype=np.int32)
+    c_gates = np.zeros(top_k, dtype=np.float32)
+
+    clib.slm_routed_ffn_f32(
+        _f32_ptr(out), _f32_ptr(x_np), _f32_ptr(w_r), _f32_ptr(w_up), _f32_ptr(w_down),
+        _f32_ptr(scratch), d_model, expert_hidden, n_experts, top_k,
+        _i32_ptr(c_idx), _f32_ptr(c_gates),
+    )
+    assert c_idx.tolist() == [0, 2]
+    assert np.array_equal(c_idx, ref_idx)
+    assert (c_gates > 0.0).all()
+    assert np.allclose(c_gates, ref_gates, atol=1e-5)
+    assert np.allclose(out, ref_t.view(-1).numpy(), atol=1e-4)
+
+
+@TEST_SETTINGS
+@given(
+    n_heads=st.sampled_from([1, 2, 4]),
+    head_dim=st.sampled_from([4, 8]),
+    seq_len=st.integers(1, 8),
+    seed=st.integers(0, 1000),
+)
+def test_p5_decode_step_dense_f32_parity(clib, n_heads: int, head_dim: int, seq_len: int, seed: int):
+    d_model = n_heads * head_dim
+    ffn_hidden = 2 * d_model
+    max_seq = 16
+    cfg = ModelConfig(
+        n_layers=1,
+        ffn_hidden=ffn_hidden,
+        vocab_size=32,
+        context_length=max_seq,
+        d_model=d_model,
+        n_heads=n_heads,
+        head_dim=head_dim,
+    )
+    torch.manual_seed(seed)
+    block = TransformerBlock(cfg).eval()
+    x_seq = torch.randn(1, seq_len, d_model)
+    with torch.no_grad():
+        ref_seq = block(x_seq)[0].numpy()
+
+    kv_k = np.zeros(n_heads * max_seq * head_dim, dtype=np.float32)
+    kv_v = np.zeros(n_heads * max_seq * head_dim, dtype=np.float32)
+    scratch = np.zeros(4 * d_model + max_seq + ffn_hidden, dtype=np.float32)
+
+    n1 = np.ascontiguousarray(block.norm1.weight.detach().numpy())
+    wq = np.ascontiguousarray(block.attn.wq.weight.detach().numpy())
+    wk = np.ascontiguousarray(block.attn.wk.weight.detach().numpy())
+    wv = np.ascontiguousarray(block.attn.wv.weight.detach().numpy())
+    wo = np.ascontiguousarray(block.attn.wo.weight.detach().numpy())
+    n2 = np.ascontiguousarray(block.norm2.weight.detach().numpy())
+    w_up = np.ascontiguousarray(block.ffn.w_up.weight.detach().numpy())
+    w_down = np.ascontiguousarray(block.ffn.w_down.weight.detach().numpy())
+
+    for pos in range(seq_len):
+        x_tok = np.ascontiguousarray(x_seq[0, pos].numpy().copy())
+        clib.slm_decode_step_dense_f32(
+            _f32_ptr(x_tok), _f32_ptr(kv_k), _f32_ptr(kv_v),
+            _f32_ptr(n1), _f32_ptr(wq), _f32_ptr(wk), _f32_ptr(wv), _f32_ptr(wo),
+            _f32_ptr(n2), _f32_ptr(w_up), _f32_ptr(w_down), _f32_ptr(scratch),
+            d_model, n_heads, head_dim, ffn_hidden, max_seq, pos,
+            ctypes.c_float(1e-6), ctypes.c_float(10000.0),
+        )
+        assert np.allclose(x_tok, ref_seq[pos], atol=1e-4)
