@@ -10,6 +10,7 @@ requires-python = ">=3.12,<3.13"
 dependencies = [
     "torch==2.16.0",
     "numpy==2.5.5",
+    "pyarrow==27.0.0",
     "pytest==9.2.0",
     "hypothesis==6.179.0",
     "crosshair-tool==0.0.118",

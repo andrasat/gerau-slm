@@ -1,0 +1,160 @@
+{
+  "registry_version": "1.0",
+  "policy": "option_a_phase1_research",
+  "policy_notes": "Phase 1 local training/evaluation only (MIT repo license does NOT cover CC BY-SA/CC BY data or derived weights/indexes). Any future closed commercial product requiring strictly zero ShareAlike must retrain from scratch on Tier-A-only (CC0/PD/CC BY/MIT) sources.",
+  "approved_date": "2026-12-28",
+  "sources": [
+    {
+      "id": "common_pile_foodista_filtered",
+      "name": "Common Pile v0.1 — Foodista Filtered",
+      "url": "https://huggingface.co/datasets/common-pile/foodista_filtered/resolve/main/foodista-dolma-0000.json.gz",
+      "card_url": "https://huggingface.co/datasets/common-pile/foodista_filtered",
+      "retrieval_date": "2026-12-28",
+      "license": "CC-BY-3.0",
+      "commercial_allowed": true,
+      "share_alike": false,
+      "redistribution_note": "Keep local under gitignored data/. CC BY 3.0 requires attribution if redistributing text; no ShareAlike.",
+      "expected_sha256": "c39b3e7efc54ec03a38fbf2aa0e471d9bcb898879b2df1ff1e6646fdbcc4476f",
+      "sha256": "c39b3e7efc54ec03a38fbf2aa0e471d9bcb898879b2df1ff1e6646fdbcc4476f",
+      "local_path": "data/raw/foodista_filtered/foodista-dolma-0000.json.gz",
+      "permitted_uses": [
+        "pretrain",
+        "tokenizer_train_seen_splits",
+        "eval_seen_unseen"
+      ],
+      "language": "en",
+      "domain": "cooking",
+      "byte_size": 33786046
+    },
+    {
+      "id": "gossminn_wikibooks_cookbook",
+      "name": "Wikibooks Cookbook (English parsed JSON)",
+      "url": "https://huggingface.co/datasets/gossminn/wikibooks-cookbook/resolve/main/recipes_parsed.json",
+      "card_url": "https://huggingface.co/datasets/gossminn/wikibooks-cookbook",
+      "retrieval_date": "2026-12-28",
+      "license": "CC-BY-SA-4.0",
+      "commercial_allowed": true,
+      "share_alike": true,
+      "redistribution_note": "Keep local under gitignored data/; not covered by repo MIT license. Derived datasets/checkpoints stay local.",
+      "expected_sha256": "e41fdc713ea3b1ae74437fcaa783274161664926ba5f8f4769905b22879bc073",
+      "sha256": "e41fdc713ea3b1ae74437fcaa783274161664926ba5f8f4769905b22879bc073",
+      "local_path": "data/raw/wikibooks_en/recipes_parsed.json",
+      "permitted_uses": [
+        "pretrain",
+        "sft_train_only",
+        "tokenizer_train_seen_splits",
+        "eval_seen_unseen",
+        "rag_seen_only"
+      ],
+      "language": "en",
+      "domain": "cooking",
+      "byte_size": 17318587
+    },
+    {
+      "id": "wikimedia_idwikibooks",
+      "name": "Indonesian Wikibooks Dump (idwikibooks-latest)",
+      "url": "https://dumps.wikimedia.org/idwikibooks/latest/idwikibooks-latest-pages-articles.xml.bz2",
+      "card_url": "https://id.wikibooks.org/",
+      "retrieval_date": "2026-12-28",
+      "license": "CC-BY-SA-4.0",
+      "commercial_allowed": true,
+      "share_alike": true,
+      "redistribution_note": "Keep local under gitignored data/; not covered by repo MIT license. Extract Resep:/cookbook/general ID pages.",
+      "expected_sha256": "4f1f44adcd54fee65618797b93c2db45e82db0bb930b8f51937aa8464768266f",
+      "sha256": "4f1f44adcd54fee65618797b93c2db45e82db0bb930b8f51937aa8464768266f",
+      "local_path": "data/raw/idwikibooks/idwikibooks-latest-pages-articles.xml.bz2",
+      "permitted_uses": [
+        "pretrain",
+        "sft_train_only",
+        "tokenizer_train_seen_splits",
+        "eval_seen_unseen",
+        "rag_seen_only"
+      ],
+      "language": "id",
+      "domain": "cooking_and_general",
+      "byte_size": 15353327
+    },
+    {
+      "id": "lorthgyu_indonesian_recipes",
+      "name": "LorthGyu Indonesian Recipes (seed set)",
+      "url": "https://huggingface.co/datasets/LorthGyu/indonesian-recipes/resolve/main/data/train.jsonl",
+      "card_url": "https://huggingface.co/datasets/LorthGyu/indonesian-recipes",
+      "retrieval_date": "2026-12-28",
+      "license": "MIT",
+      "commercial_allowed": true,
+      "share_alike": false,
+      "redistribution_note": "Keep local under gitignored data/. Tiny 160-row seed set in train.jsonl (unverified human vs LLM authorship); inspect and dedupe.",
+      "expected_sha256": "e4b8df04194ae16bc66fe29f6ac5775ffcc15f2811f25b1bcb28b8413f0dc460",
+      "sha256": "e4b8df04194ae16bc66fe29f6ac5775ffcc15f2811f25b1bcb28b8413f0dc460",
+      "local_path": "data/raw/lorthgyu_id/train.jsonl",
+      "permitted_uses": [
+        "pretrain",
+        "sft_train_only",
+        "tokenizer_train_seen_splits",
+        "eval_seen_unseen"
+      ],
+      "language": "id",
+      "domain": "cooking",
+      "byte_size": 168233
+    },
+    {
+      "id": "wikimedia_wikipedia_id_shard1",
+      "name": "Wikimedia Wikipedia 20231101 Indonesian (shard 1 of 3)",
+      "url": "https://huggingface.co/datasets/wikimedia/wikipedia/resolve/main/20231101.id/train-00001-of-00003.parquet",
+      "card_url": "https://huggingface.co/datasets/wikimedia/wikipedia",
+      "retrieval_date": "2026-12-28",
+      "license": "CC-BY-SA-3.0+GFDL",
+      "commercial_allowed": true,
+      "share_alike": true,
+      "redistribution_note": "Keep local under gitignored data/; not covered by repo MIT license. Derived artifacts stay local.",
+      "expected_sha256": "2c0912b6e653251cbdf93df70ea24e20485744e188887158242d0c493c66c64b",
+      "sha256": "2c0912b6e653251cbdf93df70ea24e20485744e188887158242d0c493c66c64b",
+      "local_path": "data/raw/wikipedia_id/train-00001-of-00003.parquet",
+      "permitted_uses": [
+        "pretrain",
+        "tokenizer_train_seen_splits",
+        "eval_seen_unseen",
+        "rag_seen_only"
+      ],
+      "language": "id",
+      "domain": "cooking_and_general",
+      "byte_size": 146487760
+    },
+    {
+      "id": "wikimedia_wikipedia_en_shard19",
+      "name": "Wikimedia Wikipedia 20231101 English (shard 19 of 41)",
+      "url": "https://huggingface.co/datasets/wikimedia/wikipedia/resolve/main/20231101.en/train-00019-of-00041.parquet",
+      "card_url": "https://huggingface.co/datasets/wikimedia/wikipedia",
+      "retrieval_date": "2026-12-28",
+      "license": "CC-BY-SA-3.0+GFDL",
+      "commercial_allowed": true,
+      "share_alike": true,
+      "redistribution_note": "Keep local under gitignored data/; not covered by repo MIT license. Derived artifacts stay local.",
+      "expected_sha256": "99c23125b0dd115d68f4a921376880e307bdfcbf3bfd66ae4ed90e853e1dadac",
+      "sha256": "99c23125b0dd115d68f4a921376880e307bdfcbf3bfd66ae4ed90e853e1dadac",
+      "local_path": "data/raw/wikipedia_en/train-00019-of-00041.parquet",
+      "permitted_uses": [
+        "pretrain",
+        "tokenizer_train_seen_splits"
+      ],
+      "language": "en",
+      "domain": "general",
+      "byte_size": 195276969
+    }
+  ],
+  "rejected_sources": [
+    {
+      "id": "m3hrdadfi/recipe_nlg_lite",
+      "reason": "Subset of RecipeNLG (CC BY-NC-SA 4.0) with scraped yummly.com blog links; unsafe for commercial use."
+    },
+    {
+      "id": "Sultannn/id_recipe",
+      "reason": "Tagged MIT on HF but sourced from Kaggle canggih/indonesian-food-recipes containing scraped Cookpad user recipes (#KitaBerbagi); license-laundering risk."
+    },
+    {
+      "id": "junwatu/indonesian-recipes",
+      "reason": "Custom research-only terms; underlying content belongs to original authors."
+    }
+  ],
+  "splits_manifest": "configs/split_manifest.json"
+}

@@ -1,0 +1,120 @@
+{
+  "version": "1.0",
+  "description": "Frozen natural-data bilingual QA template families (Step 4). SFT uses 'sft' only; dev/test evaluation use disjoint 'dev' and 'test' families.",
+  "families": {
+    "sft": {
+      "en": {
+        "ingredient_quantity": [
+          "How much {ingredient} is needed for {dish}? ",
+          "What quantity of {ingredient} is used in {dish}? "
+        ],
+        "ingredient_list": [
+          "What are the main ingredients in {dish}? ",
+          "Which ingredients are used to prepare {dish}? "
+        ],
+        "cook_time": [
+          "How long does it take to cook {dish}? ",
+          "What is the cooking time for {dish}? "
+        ],
+        "origin_region": [
+          "Where does {dish} originate from? ",
+          "Which region is {dish} associated with? "
+        ]
+      },
+      "id": {
+        "ingredient_quantity": [
+          "Berapa banyak {ingredient} yang dibutuhkan untuk {dish}? ",
+          "Berapa takaran {ingredient} dalam resep {dish}? "
+        ],
+        "ingredient_list": [
+          "Apa saja bahan utama untuk membuat {dish}? ",
+          "Bahan apa yang digunakan dalam {dish}? "
+        ],
+        "cook_time": [
+          "Berapa lama waktu memasak {dish}? ",
+          "Berapa menit yang dibutuhkan untuk membuat {dish}? "
+        ],
+        "origin_region": [
+          "Dari daerah mana asal hidangan {dish}? ",
+          "Hidangan {dish} berasal dari wilayah mana? "
+        ]
+      }
+    },
+    "dev": {
+      "en": {
+        "ingredient_quantity": [
+          "State the amount of {ingredient} required for {dish}: ",
+          "Give the quantity of {ingredient} in {dish}: "
+        ],
+        "ingredient_list": [
+          "List the key ingredients of {dish}: ",
+          "Name the primary ingredients used in {dish}: "
+        ],
+        "cook_time": [
+          "State the preparation or cooking duration for {dish}: ",
+          "Tell me how long {dish} takes to make: "
+        ],
+        "origin_region": [
+          "Name the region or origin of {dish}: ",
+          "Identify where {dish} comes from: "
+        ]
+      },
+      "id": {
+        "ingredient_quantity": [
+          "Sebutkan jumlah {ingredient} yang dipakai pada {dish}: ",
+          "Berikan takaran {ingredient} untuk membuat {dish}: "
+        ],
+        "ingredient_list": [
+          "Sebutkan bahan-bahan utama pada {dish}: ",
+          "Tuliskan bahan pokok untuk hidangan {dish}: "
+        ],
+        "cook_time": [
+          "Sebutkan durasi memasak {dish}: ",
+          "Berapa lama {dish} harus dimasak? "
+        ],
+        "origin_region": [
+          "Sebutkan daerah asal {dish}: ",
+          "Dari mana hidangan {dish} berasal? "
+        ]
+      }
+    },
+    "test": {
+      "en": {
+        "ingredient_quantity": [
+          "In {dish}, what amount of {ingredient} is called for? ",
+          "Specify the required {ingredient} measurement for {dish}: "
+        ],
+        "ingredient_list": [
+          "Identify the essential ingredients for {dish}: ",
+          "Which key ingredients make up {dish}? "
+        ],
+        "cook_time": [
+          "How much cooking time does {dish} require? ",
+          "Specify the cooking duration of {dish}: "
+        ],
+        "origin_region": [
+          "Which region or cuisine is the origin of {dish}? ",
+          "Report the geographic origin of {dish}: "
+        ]
+      },
+      "id": {
+        "ingredient_quantity": [
+          "Pada hidangan {dish}, berapa ukuran {ingredient} yang diperlukan? ",
+          "Tentukan takaran {ingredient} untuk resep {dish}: "
+        ],
+        "ingredient_list": [
+          "Tentukan bahan utama yang menyusun {dish}: ",
+          "Apa saja bahan pokok dalam masakan {dish}? "
+        ],
+        "cook_time": [
+          "Tentukan lama waktu memasak untuk {dish}: ",
+          "Berapa durasi yang diperlukan untuk memasak {dish}? "
+        ],
+        "origin_region": [
+          "Tentukan daerah atau asal kuliner {dish}: ",
+          "Dari wilayah manakah {dish} berasal? "
+        ]
+      }
+    }
+  }
+}

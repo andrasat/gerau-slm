@@ -1,0 +1,663 @@
+{
+  "manifest_version": "1.0",
+  "generated_by": "scripts/step4_prepare_corpus.py",
+  "seed": 0,
+  "jaccard_threshold": 0.8,
+  "split_ratios": [
+    0.6,
+    0.1,
+    0.1,
+    0.1,
+    0.1
+  ],
+  "eval_templates_file": "configs/eval_templates_natural.json",
+  "eval_templates_sha256": "411824be47f0e99486ff642760d72356c5e3b5befea09c9a9c0266124c0356e5",
+  "retrieval_registry": [
+    {
+      "id": "common_pile_foodista_filtered",
+      "name": "Common Pile v0.1 — Foodista Filtered",
+      "url": "https://huggingface.co/datasets/common-pile/foodista_filtered/resolve/main/foodista-dolma-0000.json.gz",
+      "local_path": "data/raw/foodista_filtered/foodista-dolma-0000.json.gz",
+      "license": "CC-BY-3.0",
+      "language": "en",
+      "domain": "cooking",
+      "retrieval_date": "2026-12-28",
+      "expected_sha256": "c39b3e7efc54ec03a38fbf2aa0e471d9bcb898879b2df1ff1e6646fdbcc4476f",
+      "sha256": "c39b3e7efc54ec03a38fbf2aa0e471d9bcb898879b2df1ff1e6646fdbcc4476f",
+      "byte_size": 33786046
+    },
+    {
+      "id": "gossminn_wikibooks_cookbook",
+      "name": "Wikibooks Cookbook (English parsed JSON)",
+      "url": "https://huggingface.co/datasets/gossminn/wikibooks-cookbook/resolve/main/recipes_parsed.json",
+      "local_path": "data/raw/wikibooks_en/recipes_parsed.json",
+      "license": "CC-BY-SA-4.0",
+      "language": "en",
+      "domain": "cooking",
+      "retrieval_date": "2026-12-28",
+      "expected_sha256": "e41fdc713ea3b1ae74437fcaa783274161664926ba5f8f4769905b22879bc073",
+      "sha256": "e41fdc713ea3b1ae74437fcaa783274161664926ba5f8f4769905b22879bc073",
+      "byte_size": 17318587
+    },
+    {
+      "id": "wikimedia_idwikibooks",
+      "name": "Indonesian Wikibooks Dump (idwikibooks-latest)",
+      "url": "https://dumps.wikimedia.org/idwikibooks/latest/idwikibooks-latest-pages-articles.xml.bz2",
+      "local_path": "data/raw/idwikibooks/idwikibooks-latest-pages-articles.xml.bz2",
+      "license": "CC-BY-SA-4.0",
+      "language": "id",
+      "domain": "cooking_and_general",
+      "retrieval_date": "2026-12-28",
+      "expected_sha256": "4f1f44adcd54fee65618797b93c2db45e82db0bb930b8f51937aa8464768266f",
+      "sha256": "4f1f44adcd54fee65618797b93c2db45e82db0bb930b8f51937aa8464768266f",
+      "byte_size": 15353327
+    },
+    {
+      "id": "lorthgyu_indonesian_recipes",
+      "name": "LorthGyu Indonesian Recipes (seed set)",
+      "url": "https://huggingface.co/datasets/LorthGyu/indonesian-recipes/resolve/main/data/train.jsonl",
+      "local_path": "data/raw/lorthgyu_id/train.jsonl",
+      "license": "MIT",
+      "language": "id",
+      "domain": "cooking",
+      "retrieval_date": "2026-12-28",
+      "expected_sha256": "e4b8df04194ae16bc66fe29f6ac5775ffcc15f2811f25b1bcb28b8413f0dc460",
+      "sha256": "e4b8df04194ae16bc66fe29f6ac5775ffcc15f2811f25b1bcb28b8413f0dc460",
+      "byte_size": 168233
+    },
+    {
+      "id": "wikimedia_wikipedia_id_shard1",
+      "name": "Wikimedia Wikipedia 20231101 Indonesian (shard 1 of 3)",
+      "url": "https://huggingface.co/datasets/wikimedia/wikipedia/resolve/main/20231101.id/train-00001-of-00003.parquet",
+      "local_path": "data/raw/wikipedia_id/train-00001-of-00003.parquet",
+      "license": "CC-BY-SA-3.0+GFDL",
+      "language": "id",
+      "domain": "cooking_and_general",
+      "retrieval_date": "2026-12-28",
+      "expected_sha256": "2c0912b6e653251cbdf93df70ea24e20485744e188887158242d0c493c66c64b",
+      "sha256": "2c0912b6e653251cbdf93df70ea24e20485744e188887158242d0c493c66c64b",
+      "byte_size": 146487760
+    },
+    {
+      "id": "wikimedia_wikipedia_en_shard19",
+      "name": "Wikimedia Wikipedia 20231101 English (shard 19 of 41)",
+      "url": "https://huggingface.co/datasets/wikimedia/wikipedia/resolve/main/20231101.en/train-00019-of-00041.parquet",
+      "local_path": "data/raw/wikipedia_en/train-00019-of-00041.parquet",
+      "license": "CC-BY-SA-3.0+GFDL",
+      "language": "en",
+      "domain": "general",
+      "retrieval_date": "2026-12-28",
+      "expected_sha256": "99c23125b0dd115d68f4a921376880e307bdfcbf3bfd66ae4ed90e853e1dadac",
+      "sha256": "99c23125b0dd115d68f4a921376880e307bdfcbf3bfd66ae4ed90e853e1dadac",
+      "byte_size": 195276969
+    }
+  ],
+  "corpus_mix_before_dedupe": {
+    "docs": 6270,
+    "chars": 8632719,
+    "lang_chars": {
+      "en": 4289246,
+      "id": 4343473
+    },
+    "lang_char_pct": {
+      "en": 49.69,
+      "id": 50.31
+    },
+    "kind_chars": {
+      "general": 1712604,
+      "recipe": 6920115
+    },
+    "kind_char_pct": {
+      "general": 19.84,
+      "recipe": 80.16
+    }
+  },
+  "parse_summary": {
+    "common_pile_foodista_filtered": {
+      "total_rows": 65640,
+      "skipped_first_post": 1,
+      "skipped_short": 2428,
+      "eligible": 63211,
+      "sampled": 1440,
+      "note": "Reservoir-sampled; Foodista byline lines stripped.",
+      "docs": 1440,
+      "chars": 1737304,
+      "lang_chars": {
+        "en": 1737304
+      },
+      "kind_chars": {
+        "recipe": 1737304
+      },
+      "lang_kind": {
+        "en_recipe": {
+          "docs": 1440,
+          "chars": 1737304
+        }
+      }
+    },
+    "gossminn_wikibooks_cookbook": {
+      "input_recipes": 3895,
+      "skipped_short": 1,
+      "eligible": 3894,
+      "kept": 1400,
+      "note": "Title prepended; Template:/Cookbook nav boilerplate lines stripped; reservoir-sampled to match clean ID recipe characters.",
+      "docs": 1400,
+      "chars": 1725291,
+      "lang_chars": {
+        "en": 1725291
+      },
+      "kind_chars": {
+        "recipe": 1725291
+      },
+      "lang_kind": {
+        "en_recipe": {
+          "docs": 1400,
+          "chars": 1725291
+        }
+      }
+    },
+    "wikimedia_idwikibooks": {
+      "pages_total": 15972,
+      "pages_ns0": 9667,
+      "pages_ns100": 1480,
+      "pages_redirect": 1988,
+      "skipped_short": 1583,
+      "skipped_ns100": 9,
+      "recipe_docs": 1551,
+      "general_eligible": 8004,
+      "general_sampled": 150,
+      "note": "MediaWiki markup stripped; ns 100 Resep: pages plus ns 0 pages with Resep:/Buku Masakan title or Bahan + Cara Membuat/Langkah/Masak body and >=3 distinct cooking keywords at >=1.0 per 1000 chars are recipes; general sampled from remaining ns 0.",
+      "docs": 1701,
+      "chars": 2151523,
+      "lang_chars": {
+        "id": 2151523
+      },
+      "kind_chars": {
+        "general": 428389,
+        "recipe": 1723134
+      },
+      "lang_kind": {
+        "id_general": {
+          "docs": 150,
+          "chars": 428389
+        },
+        "id_recipe": {
+          "docs": 1551,
+          "chars": 1723134
+        }
+      }
+    },
+    "lorthgyu_indonesian_recipes": {
+      "total_rows": 160,
+      "skipped_short": 0,
+      "kept": 160,
+      "note": "Formatted as Indonesian recipe text (name/meta/bahan/langkah).",
+      "docs": 160,
+      "chars": 159354,
+      "lang_chars": {
+        "id": 159354
+      },
+      "kind_chars": {
+        "recipe": 159354
+      },
+      "lang_kind": {
+        "id_recipe": {
+          "docs": 160,
+          "chars": 159354
+        }
+      }
+    },
+    "wikimedia_wikipedia_id_shard1": {
+      "rows": 221874,
+      "skipped_short": 34353,
+      "culinary_eligible": 787,
+      "culinary_kept": 787,
+      "general_eligible": 184374,
+      "general_sampled": 340,
+      "note": "Culinary = title matches unambiguous culinary term (unless bad title marker) or body has >=3 distinct strong food keywords at >=2.0 per 1000 chars and the lead is not a non-food subject (person/place/brand/event/media/science); docs capped at 8000 chars.",
+      "docs": 1127,
+      "chars": 2032596,
+      "lang_chars": {
+        "id": 2032596
+      },
+      "kind_chars": {
+        "general": 457564,
+        "recipe": 1575032
+      },
+      "lang_kind": {
+        "id_general": {
+          "docs": 340,
+          "chars": 457564
+        },
+        "id_recipe": {
+          "docs": 787,
+          "chars": 1575032
+        }
+      }
+    },
+    "wikimedia_wikipedia_en_shard19": {
+      "rows": 156288,
+      "skipped_short": 44679,
+      "skipped_list_or_disambig": 4094,
+      "eligible": 107515,
+      "sampled": 442,
+      "note": "General only; docs capped at 4000 chars.",
+      "docs": 442,
+      "chars": 826651,
+      "lang_chars": {
+        "en": 826651
+      },
+      "kind_chars": {
+        "general": 826651
+      },
+      "lang_kind": {
+        "en_general": {
+          "docs": 442,
+          "chars": 826651
+        }
+      }
+    }
+  },
+  "dedupe": {
+    "input_docs": 6270,
+    "exact_duplicate_docs_removed": 0,
+    "after_exact_dedupe_docs": 6270,
+    "deduped_docs": 6270,
+    "families": 6037,
+    "multi_doc_families": 176,
+    "docs_in_multi_doc_families": 409,
+    "extra_docs_grouped_in_families": 233,
+    "jaccard_threshold": 0.8
+  },
+  "splits": {
+    "train_sft": {
+      "docs": 3750,
+      "chars": 5088419,
+      "lang": {
+        "en": {
+          "docs": 1967,
+          "chars": 2563361,
+          "char_pct": 50.38
+        },
+        "id": {
+          "docs": 1783,
+          "chars": 2525058,
+          "char_pct": 49.62
+        }
+      },
+      "kind": {
+        "recipe": {
+          "docs": 3208,
+          "chars": 4116604,
+          "char_pct": 80.9
+        },
+        "general": {
+          "docs": 542,
+          "chars": 971815,
+          "char_pct": 19.1
+        }
+      },
+      "sources": {
+        "common_pile_foodista_filtered": 870,
+        "gossminn_wikibooks_cookbook": 832,
+        "lorthgyu_indonesian_recipes": 94,
+        "wikimedia_idwikibooks": 1027,
+        "wikimedia_wikipedia_en_shard19": 265,
+        "wikimedia_wikipedia_id_shard1": 662
+      },
+      "file": "data/processed/splits/train_sft.jsonl",
+      "byte_size": 6185783,
+      "sha256": "283f578b53997079ba706e91a90ddae6a86fb5b268d05a168f340c8d413c70d9"
+    },
+    "dev_seen": {
+      "docs": 631,
+      "chars": 862570,
+      "lang": {
+        "en": {
+          "docs": 333,
+          "chars": 404325,
+          "char_pct": 46.87
+        },
+        "id": {
+          "docs": 298,
+          "chars": 458245,
+          "char_pct": 53.13
+        }
+      },
+      "kind": {
+        "recipe": {
+          "docs": 536,
+          "chars": 685125,
+          "char_pct": 79.43
+        },
+        "general": {
+          "docs": 95,
+          "chars": 177445,
+          "char_pct": 20.57
+        }
+      },
+      "sources": {
+        "common_pile_foodista_filtered": 149,
+        "gossminn_wikibooks_cookbook": 139,
+        "lorthgyu_indonesian_recipes": 16,
+        "wikimedia_idwikibooks": 176,
+        "wikimedia_wikipedia_en_shard19": 45,
+        "wikimedia_wikipedia_id_shard1": 106
+      },
+      "file": "data/processed/splits/dev_seen.jsonl",
+      "byte_size": 1048501,
+      "sha256": "b7a1874167406b2d98917f45de3778e67cadf0b2ef986072658da64a22d89a70"
+    },
+    "test_seen": {
+      "docs": 635,
+      "chars": 905177,
+      "lang": {
+        "en": {
+          "docs": 327,
+          "chars": 441556,
+          "char_pct": 48.78
+        },
+        "id": {
+          "docs": 308,
+          "chars": 463621,
+          "char_pct": 51.22
+        }
+      },
+      "kind": {
+        "recipe": {
+          "docs": 532,
+          "chars": 700812,
+          "char_pct": 77.42
+        },
+        "general": {
+          "docs": 103,
+          "chars": 204365,
+          "char_pct": 22.58
+        }
+      },
+      "sources": {
+        "common_pile_foodista_filtered": 138,
+        "gossminn_wikibooks_cookbook": 145,
+        "lorthgyu_indonesian_recipes": 11,
+        "wikimedia_idwikibooks": 168,
+        "wikimedia_wikipedia_en_shard19": 44,
+        "wikimedia_wikipedia_id_shard1": 129
+      },
+      "file": "data/processed/splits/test_seen.jsonl",
+      "byte_size": 1091720,
+      "sha256": "01fc1da8de530e381f331495d3889b6f46465f69d541c8985968cd5134316076"
+    },
+    "dev_unseen": {
+      "docs": 631,
+      "chars": 869952,
+      "lang": {
+        "en": {
+          "docs": 328,
+          "chars": 429057,
+          "char_pct": 49.32
+        },
+        "id": {
+          "docs": 303,
+          "chars": 440895,
+          "char_pct": 50.68
+        }
+      },
+      "kind": {
+        "recipe": {
+          "docs": 535,
+          "chars": 701666,
+          "char_pct": 80.66
+        },
+        "general": {
+          "docs": 96,
+          "chars": 168286,
+          "char_pct": 19.34
+        }
+      },
+      "sources": {
+        "common_pile_foodista_filtered": 138,
+        "gossminn_wikibooks_cookbook": 146,
+        "lorthgyu_indonesian_recipes": 17,
+        "wikimedia_idwikibooks": 167,
+        "wikimedia_wikipedia_en_shard19": 44,
+        "wikimedia_wikipedia_id_shard1": 119
+      },
+      "file": "data/processed/splits/dev_unseen.jsonl",
+      "byte_size": 1053806,
+      "sha256": "9381c76a397be53a09bfbbbf74dcbf98333768c62fddc745fe763dcebf9d5e2a"
+    },
+    "test_unseen": {
+      "docs": 623,
+      "chars": 906601,
+      "lang": {
+        "en": {
+          "docs": 327,
+          "chars": 450947,
+          "char_pct": 49.74
+        },
+        "id": {
+          "docs": 296,
+          "chars": 455654,
+          "char_pct": 50.26
+        }
+      },
+      "kind": {
+        "recipe": {
+          "docs": 527,
+          "chars": 715908,
+          "char_pct": 78.97
+        },
+        "general": {
+          "docs": 96,
+          "chars": 190693,
+          "char_pct": 21.03
+        }
+      },
+      "sources": {
+        "common_pile_foodista_filtered": 145,
+        "gossminn_wikibooks_cookbook": 138,
+        "lorthgyu_indonesian_recipes": 22,
+        "wikimedia_idwikibooks": 163,
+        "wikimedia_wikipedia_en_shard19": 44,
+        "wikimedia_wikipedia_id_shard1": 111
+      },
+      "file": "data/processed/splits/test_unseen.jsonl",
+      "byte_size": 1089308,
+      "sha256": "b9166a28dc453975a2427b861ccdf0b4a97bfcba384e5427266cef6e32cc9cc2"
+    }
+  },
+  "decontamination": {
+    "clean": true,
+    "family_overlap_count": 0,
+    "recipe_family_key_overlap_count": 0,
+    "hash_overlap_count": 0,
+    "eval_overlap_count": 0
+  },
+  "tokenizer": {
+    "tokenizer_training_corpus": {
+      "included_splits": [
+        "train_sft",
+        "dev_seen",
+        "test_seen"
+      ],
+      "excluded_splits": [
+        "dev_unseen",
+        "test_unseen"
+      ],
+      "max_chars_per_lang": 3000000,
+      "en_chars": 2999782,
+      "id_chars": 2999895,
+      "corpus_sha256": "7b8f5719a71e74da3dee06009dee392292b439c12ea022ecd8e85fbc5ab19cf0"
+    },
+    "trained_vocab_size": 16000,
+    "merges_learned": 15741,
+    "tokenizer_16k_file": "data/processed/tokenizer_16k.json",
+    "tokenizer_16k_sha256": "aa45a3740d228582d1eda9aa3beb69fb749a17b8e604990762fd9a8e9b742f46",
+    "vocab_cuts": {
+      "8000": {
+        "vocab_size": 8000,
+        "merges": 7741,
+        "en": {
+          "n_texts": 333,
+          "n_words": 70012,
+          "n_bytes": 406961,
+          "n_tokens": 108782,
+          "tokens_per_word": 1.5537622121921957,
+          "bytes_per_token": 3.7410692945524078
+        },
+        "id": {
+          "n_texts": 298,
+          "n_words": 67127,
+          "n_bytes": 459372,
+          "n_tokens": 111947,
+          "tokens_per_word": 1.6676896032892874,
+          "bytes_per_token": 4.10347753847803
+        },
+        "combined": {
+          "n_texts": 631,
+          "n_words": 137139,
+          "n_tokens": 220729,
+          "tokens_per_word": 1.6095275596292813,
+          "bytes_per_token": 3.924871675221652
+        },
+        "en_effective_context_words": 164.7614,
+        "id_effective_context_words": 153.5058,
+        "combined_effective_context_words": 159.0529,
+        "dev_seen_en_token_share": 0.4928,
+        "dev_seen_id_token_share": 0.5072,
+        "embedding_params": 2048000,
+        "dense_small_non_embedding_params": 4721920,
+        "dense_small_total_params": 6769920,
+        "dense_large_total_params": 9917696,
+        "routed_total_params": 9920768,
+        "routed_active_non_embedding_params": 4727040
+      },
+      "10000": {
+        "vocab_size": 10000,
+        "merges": 9741,
+        "en": {
+          "n_texts": 333,
+          "n_words": 70012,
+          "n_bytes": 406961,
+          "n_tokens": 105313,
+          "tokens_per_word": 1.5042135633891334,
+          "bytes_per_token": 3.8642997540664497
+        },
+        "id": {
+          "n_texts": 298,
+          "n_words": 67127,
+          "n_bytes": 459372,
+          "n_tokens": 107966,
+          "tokens_per_word": 1.6083841077360823,
+          "bytes_per_token": 4.254783913454236
+        },
+        "combined": {
+          "n_texts": 631,
+          "n_words": 137139,
+          "n_tokens": 213279,
+          "tokens_per_word": 1.5552031150876118,
+          "bytes_per_token": 4.061970470604232
+        },
+        "en_effective_context_words": 170.1886,
+        "id_effective_context_words": 159.166,
+        "combined_effective_context_words": 164.6087,
+        "dev_seen_en_token_share": 0.4938,
+        "dev_seen_id_token_share": 0.5062,
+        "embedding_params": 2560000,
+        "dense_small_non_embedding_params": 4721920,
+        "dense_small_total_params": 7281920,
+        "dense_large_total_params": 10429696,
+        "routed_total_params": 10432768,
+        "routed_active_non_embedding_params": 4727040
+      },
+      "12000": {
+        "vocab_size": 12000,
+        "merges": 11741,
+        "en": {
+          "n_texts": 333,
+          "n_words": 70012,
+          "n_bytes": 406961,
+          "n_tokens": 102585,
+          "tokens_per_word": 1.4652488144889448,
+          "bytes_per_token": 3.9670614612272748
+        },
+        "id": {
+          "n_texts": 298,
+          "n_words": 67127,
+          "n_bytes": 459372,
+          "n_tokens": 105006,
+          "tokens_per_word": 1.5642885873046612,
+          "bytes_per_token": 4.374721444488887
+        },
+        "combined": {
+          "n_texts": 631,
+          "n_words": 137139,
+          "n_tokens": 207591,
+          "tokens_per_word": 1.5137269485704286,
+          "bytes_per_token": 4.173268590642176
+        },
+        "en_effective_context_words": 174.7144,
+        "id_effective_context_words": 163.6527,
+        "combined_effective_context_words": 169.119,
+        "dev_seen_en_token_share": 0.4942,
+        "dev_seen_id_token_share": 0.5058,
+        "embedding_params": 3072000,
+        "dense_small_non_embedding_params": 4721920,
+        "dense_small_total_params": 7793920,
+        "dense_large_total_params": 10941696,
+        "routed_total_params": 10944768,
+        "routed_active_non_embedding_params": 4727040
+      },
+      "16000": {
+        "vocab_size": 16000,
+        "merges": 15741,
+        "en": {
+          "n_texts": 333,
+          "n_words": 70012,
+          "n_bytes": 406961,
+          "n_tokens": 98927,
+          "tokens_per_word": 1.413000628463692,
+          "bytes_per_token": 4.11375054332993
+        },
+        "id": {
+          "n_texts": 298,
+          "n_words": 67127,
+          "n_bytes": 459372,
+          "n_tokens": 100928,
+          "tokens_per_word": 1.5035380696292102,
+          "bytes_per_token": 4.551482244768548
+        },
+        "combined": {
+          "n_texts": 631,
+          "n_words": 137139,
+          "n_tokens": 199855,
+          "tokens_per_word": 1.457317028708099,
+          "bytes_per_token": 4.334807735608316
+        },
+        "en_effective_context_words": 181.1747,
+        "id_effective_context_words": 170.2651,
+        "combined_effective_context_words": 175.6653,
+        "dev_seen_en_token_share": 0.495,
+        "dev_seen_id_token_share": 0.505,
+        "embedding_params": 4096000,
+        "dense_small_non_embedding_params": 4721920,
+        "dense_small_total_params": 8817920,
+        "dense_large_total_params": 11965696,
+        "routed_total_params": 11968768,
+        "routed_active_non_embedding_params": 4727040
+      }
+    },
+    "chosen_vocab_size": 12000,
+    "chosen_tokenizer_file": "data/processed/tokenizer.json",
+    "chosen_tokenizer_sha256": "91b6098424594d8d33c74b2919047159b3f92a2928c34774655124984a06c7c9",
+    "roundtrip": {
+      "splits": [
+        "dev_seen",
+        "dev_unseen"
+      ],
+      "docs_checked": 1262,
+      "chars_checked": 1732522,
+      "all_ok": true
+    }
+  }
+}
