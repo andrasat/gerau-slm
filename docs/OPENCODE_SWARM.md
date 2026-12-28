@@ -11,7 +11,7 @@ Project config lives in `opencode.jsonc`; agent prompts live in `.opencode/agent
 | `verifier` | subagent | `opencode-go/deepseek-v4.1-flash#low` | Cheap read-only test/check runner and falsifier (flat Go quota) |
 | `reviewer` | subagent | `google/gemini-4-neon#high` | Frontier read-only review worker (user's Google key) |
 | `explore` | built-in subagent | `opencode-go/deepseek-v4.1-flash#low` | Cheap read-only repo/web reconnaissance (flat Go quota) |
-| `teacher` | primary (user-selected) | `google/gemini-4-neon#high` | Patient read-only educator for learning the project; not launchable by the orchestrator |
+| `teacher` | primary (user-selected) | `google/gemini-4-neon#high` | Critical, factual, read-only educator for learning the project; not launchable by the orchestrator |
 
 Only the orchestrator can launch subagents, and only the four agents listed above. Worker agents cannot spawn further subagents. `experimental.subagent_depth` is set to `1`.
 
