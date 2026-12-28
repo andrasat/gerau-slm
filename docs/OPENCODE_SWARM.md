@@ -11,6 +11,7 @@ Project config lives in `opencode.jsonc`; agent prompts live in `.opencode/agent
 | `verifier` | subagent | `opencode-go/deepseek-v4.1-flash#low` | Cheap read-only test/check runner and falsifier (flat Go quota) |
 | `reviewer` | subagent | `google/gemini-4-neon#high` | Frontier read-only review worker (user's Google key) |
 | `explore` | built-in subagent | `opencode-go/deepseek-v4.1-flash#low` | Cheap read-only repo/web reconnaissance (flat Go quota) |
+| `teacher` | primary (user-selected) | `google/gemini-4-neon#high` | Patient read-only educator for learning the project; not launchable by the orchestrator |
 
 Only the orchestrator can launch subagents, and only the four agents listed above. Worker agents cannot spawn further subagents. `experimental.subagent_depth` is set to `1`.
 
@@ -19,6 +20,7 @@ Only the orchestrator can launch subagents, and only the four agents listed abov
 - New sessions default to `orchestrator` with the strong model.
 - In the TUI, use `/swarm <task>` to explicitly select the orchestrator and strong reasoning model for a task.
 - Use `/agents` and `/models` to inspect or switch; config changes reload automatically.
+- To learn instead of build, switch to the `teacher` agent (`/agents`). It is read-only and answers project questions with grounded explanations; it is intentionally outside the orchestrator's subagent allowlist.
 - **Model mix adopted 2026-12-27 (user decision):** hybrid escalation across two providers.
   - **Orchestrator default:** `google/gemini-4-hydrogen#high` on the user's Google API key (tier 1) — **on trial; evaluate over Step 1** (~$0.22/turn at typical orchestrator context, cache reads $0.075/M). Directional quality: Terminal-Bench 4.1 ~57% (third-party, unverified) vs GLM-5.3#high ~31% (Z.ai Code Bench) — a class above; adapted from Gemini 4 Carbon per Google's model card. Drop back to `opencode-go/glm-5.3#high` if it disappoints.
   - **Escalation ladder:** `google/gemini-4-hydrogen#high` (default) → `google/gemini-4-hydrogen#xhigh` (hard turns) → `google/gemini-4-neon#high` (hardest sessions; ~$0.45/turn; TB 4.1 ~65%, frontier class) — switch per session via `/models` or `/swarm`.
