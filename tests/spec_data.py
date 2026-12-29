@@ -4,7 +4,8 @@ Verification levels per plan §1.7.
 Required public interface (`src/slm/data.py`):
   # --- Step 1 (preserved) ---
   EncodedExample, EvalProbe, CopyDataset, OverfitDataset,
-  encode_lm_text, encode_qa_pair, make_copy_dataset, make_overfit_fact_dataset, collate_batch
+  encode_lm_text, encode_qa_pair(..., align_trailing_space: bool | None = None),
+  make_copy_dataset, make_overfit_fact_dataset, collate_batch
 
   # --- Step 3 (Section 2 synthetic controlled bilingual task + packing) ---
   EXPOSURE_BUCKETS: tuple[int, ...] = (1, 2, 4, 8, 16, 32)
@@ -94,6 +95,9 @@ P9 (L3 + L2): Sequence packing & exact 4M-token accounting:
     - build_pretrain_dataset(..., context_length=256, token_budget=4_000_000) returns
       15,625 sequences totaling exactly 4,000,000 input tokens and 4,000,000 target tokens,
       with realized fact_bearing_tokens + filler_tokens accounting recorded.
+    - Fact-bearing documents and filler documents are shuffled/interleaved throughout the
+      packed stream (both first half and second half of packed sequences contain fact-bearing
+      tokens, avoiding catastrophic forgetting in a pure-filler tail).
 """
 
 from __future__ import annotations
@@ -233,6 +237,105 @@ def test_p3_encode_qa_pair_alignment_and_masking(prompt: str, answer: str):
     assert all(t == -100 for t in ex.target_ids[:prefix_len])
     assert list(ex.target_ids[prefix_len:]) == a_ids
     assert any(t != -100 for t in ex.target_ids)
+
+
+def test_p3_encode_qa_pair_bpe_trailing_space_alignment():
+    from pathlib import Path
+    from slm.tokenizer import ByteBPETokenizer
+
+    tok_path = Path("data/processed/tokenizer.json")
+    if not tok_path.is_file():
+        pytest.skip("locked BPE tokenizer not present")
+    bpe = ByteBPETokenizer.load(tok_path)
+    prompt = "Give the ingredient A used for Kale: "
+    answer = "velgrain"
+    ex = encode_qa_pair(prompt, answer, bpe, max_length=64)
+    expected_p = bpe.encode("Give the ingredient A used for Kale:")
+    expected_a = bpe.encode(" velgrain", add_eos=True)
+    assert list(ex.input_ids) == expected_p + expected_a[:-1]
+    assert list(ex.target_ids[len(expected_p) - 1 :]) == expected_a
+    # Full concatenated text matches pretraining BPE tokenization without isolated trailing space.
+    assert list(ex.input_ids) == bpe.encode(prompt + answer)
+
+    # Explicit opt-out preserves raw boundary.
+    ex_raw = encode_qa_pair(prompt, answer, bpe, max_length=64, align_trailing_space=False)
+    assert list(ex_raw.input_ids) == bpe.encode(prompt) + bpe.encode(answer, add_eos=True)[:-1]
+
+
+_MISSING = object()
+
+
+class _StubTokenizer:
+    """ByteTokenizer wrapper with a configurable (or absent) vocab_size."""
+
+    def __init__(self, vocab_size: object = _MISSING) -> None:
+        self._inner = ByteTokenizer()
+        self.eos_id = self._inner.eos_id
+        if vocab_size is not _MISSING:
+            self.vocab_size = vocab_size
+
+    def encode(
+        self, text: str, *, add_bos: bool = False, add_eos: bool = False
+    ) -> list[int]:
+        return self._inner.encode(text, add_bos=add_bos, add_eos=add_eos)
+
+
+def test_p3_encode_qa_pair_alignment_adversarial():
+    tok = _StubTokenizer()
+    for bad in (1, 0, "true"):
+        with pytest.raises(ValueError):
+            encode_qa_pair(
+                "Q: ",
+                "velbean",
+                tok,
+                max_length=64,
+                align_trailing_space=bad,  # type: ignore[arg-type]
+            )
+
+    aligned = _StubTokenizer(vocab_size=260)
+
+    def target_boundary(ex: EncodedExample) -> int:
+        return next(i for i, t in enumerate(ex.target_ids) if t != -100)
+
+    # Whitespace-only prompt is not stripped to empty.
+    ex_space = encode_qa_pair(" ", "velbean", aligned, max_length=64)
+    assert list(ex_space.input_ids) == aligned.encode(" ") + aligned.encode(
+        "velbean", add_eos=True
+    )[:-1]
+    assert target_boundary(ex_space) == 0
+
+    # Multiple trailing spaces: peel only one space.
+    ex_two = encode_qa_pair("Q:  ", "velbean", aligned, max_length=64)
+    p_ids = aligned.encode("Q: ")
+    a_ids = aligned.encode(" velbean", add_eos=True)
+    assert list(ex_two.input_ids) == p_ids + a_ids[:-1]
+    assert list(ex_two.target_ids) == [-100] * (len(p_ids) - 1) + a_ids
+
+    # Leading-space answer: no shift or double space.
+    ex_lead = encode_qa_pair("Q: ", " velbean", aligned, max_length=64)
+    p_ids = aligned.encode("Q: ")
+    a_ids = aligned.encode(" velbean", add_eos=True)
+    assert list(ex_lead.input_ids) == p_ids + a_ids[:-1]
+    assert list(ex_lead.target_ids) == [-100] * (len(p_ids) - 1) + a_ids
+
+
+def test_p3_align_trailing_space_vocab_size_defaults():
+    prompt, answer = "Q: ", "velbean"
+    tok = ByteTokenizer()
+    unaligned_targets = [-100] * (len(tok.encode(prompt)) - 1) + tok.encode(
+        answer, add_eos=True
+    )
+    aligned_targets = [-100] * (len(tok.encode(prompt[:-1])) - 1) + tok.encode(
+        " " + answer, add_eos=True
+    )
+    assert unaligned_targets != aligned_targets
+
+    for vocab_size in (_MISSING, None, 259, True):
+        ex = encode_qa_pair(prompt, answer, _StubTokenizer(vocab_size), max_length=64)
+        assert list(ex.target_ids) == unaligned_targets
+
+    ex = encode_qa_pair(prompt, answer, _StubTokenizer(260), max_length=64)
+    assert list(ex.target_ids) == aligned_targets
 
 
 @TEST_SETTINGS
@@ -490,3 +593,13 @@ def test_p9_exact_4m_token_accounting():
     assert stats["fact_bearing_tokens"] > 0
     assert stats["filler_tokens"] > 0
     assert stats["fact_bearing_tokens"] + stats["filler_tokens"] == 4_000_000
+
+    # Fact-bearing documents must be interleaved throughout the stream (not front-loaded
+    # before a pure-filler tail). Check both first and second halves of packed sequences.
+    mid = len(packed) // 2
+    sample_first = " ".join(tok.decode(ex.input_ids) for ex in packed[:200])
+    sample_second = " ".join(tok.decode(ex.input_ids) for ex in packed[mid : mid + 200])
+    tail_sample = " ".join(tok.decode(ex.input_ids) for ex in packed[-200:])
+    assert "fictional dish" in sample_first or "hidangan fiktif" in sample_first or "Resep " in sample_first
+    assert "fictional dish" in sample_second or "hidangan fiktif" in sample_second or "Resep " in sample_second
+    assert "fictional dish" in tail_sample or "hidangan fiktif" in tail_sample or "Resep " in tail_sample

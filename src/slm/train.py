@@ -15,7 +15,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -34,10 +34,12 @@ __all__ = [
     "TrainResult",
     "build_optimizer",
     "compute_lm_loss",
+    "evaluate_lm_loss",
     "load_model_from_checkpoint",
     "lr_at_step",
     "save_checkpoint",
     "set_seed",
+    "train_sft_epochs",
     "train_steps",
     "write_run_manifest",
 ]
@@ -313,6 +315,81 @@ def train_steps(
         tokens_seen=tokens_seen,
         elapsed_sec=elapsed_sec,
     )
+
+
+def train_sft_epochs(
+    model: TransformerLM,
+    examples: Sequence[EncodedExample],
+    train_cfg: TrainConfig,
+    *,
+    pad_id: int,
+    epochs: int = 2,
+    log_path: Path | None = None,
+) -> TrainResult:
+    """Run ``epochs`` deterministic SFT passes over ``examples``.
+
+    Each epoch performs ``ceil(len(examples) / (batch_size * grad_accum_steps))``
+    optimizer steps, delegated to :func:`train_steps`.
+    """
+    epochs = _require_int("epochs", epochs, lo=1)
+    items = tuple(examples)
+    if not items:
+        raise ValueError("examples must be non-empty")
+
+    eff_batch = train_cfg.batch_size * train_cfg.grad_accum_steps
+    steps_per_epoch = math.ceil(len(items) / eff_batch)
+    total_steps = epochs * steps_per_epoch
+    cfg = replace(
+        train_cfg,
+        max_steps=total_steps,
+        warmup_steps=min(train_cfg.warmup_steps, total_steps),
+    )
+    return train_steps(model, items, cfg, pad_id=pad_id, log_path=log_path)
+
+
+def evaluate_lm_loss(
+    model: TransformerLM,
+    examples: Sequence[EncodedExample],
+    *,
+    pad_id: int,
+    batch_size: int = 8,
+    max_batches: int | None = None,
+) -> float:
+    """Token-weighted mean LM loss over sequential batches in eval mode."""
+    items = tuple(examples)
+    if not items:
+        raise ValueError("examples must be non-empty")
+    batch_size = _require_int("batch_size", batch_size, lo=1)
+    if max_batches is not None:
+        max_batches = _require_int("max_batches", max_batches, lo=1)
+
+    device = next(model.parameters()).device
+    was_training = model.training
+    model.eval()
+    total_loss = 0.0
+    total_valid_tokens = 0
+    try:
+        with torch.no_grad():
+            n_batches = math.ceil(len(items) / batch_size)
+            if max_batches is not None:
+                n_batches = min(n_batches, max_batches)
+            for batch_idx in range(n_batches):
+                start = batch_idx * batch_size
+                batch = items[start : start + batch_size]
+                x, y = collate_batch(batch, pad_id=pad_id)
+                x = x.to(device)
+                y = y.to(device)
+                logits = model(x)
+                loss = compute_lm_loss(logits, y)
+                n_valid = int((y != -100).sum().item())
+                total_loss += float(loss.item()) * n_valid
+                total_valid_tokens += n_valid
+    finally:
+        model.train(was_training)
+
+    if total_valid_tokens == 0:
+        raise ValueError("examples must contain at least one non-ignored token")
+    return total_loss / total_valid_tokens
 
 
 def save_checkpoint(

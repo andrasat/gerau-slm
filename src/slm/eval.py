@@ -6,25 +6,33 @@ scoring, and routing inspection.  CPU-first and Python 3.12 compatible.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 
+from slm.corpus import normalize_quantity_text
 from slm.data import SyntheticEvalProbe, SyntheticPools
 from slm.model import TransformerLM
 from slm.routing import RoutedFFN, compute_routing_stats
 
 __all__ = [
     "bits_above_chance",
+    "build_frozen_eval_manifest",
     "bytes_per_stored_fact",
     "chance_floor",
+    "cross_lingual_matrix",
     "evaluate_cloze",
     "evaluate_generative_qa",
     "inspect_routing",
     "normalize_answer",
+    "paired_bootstrap_ci",
+    "summarize_across_seeds",
 ]
 
 _TRAILING_PUNCTUATION = ".,;:!? \t\n\r\f\v"
@@ -32,6 +40,7 @@ _PREDICTION_KEYS = (
     "dish_id",
     "fact_type",
     "eval_lang",
+    "lang_condition",
     "exposure_bucket",
     "expected",
     "predicted",
@@ -63,7 +72,7 @@ def _require_finite_float(name: str, value: object) -> float:
 
 def _validate_probes(
     probes: Sequence[SyntheticEvalProbe],
-) -> tuple[SyntheticEvalProbe, ...]:
+) -> tuple[Any, ...]:
     try:
         items = tuple(probes)
     except TypeError as exc:
@@ -127,7 +136,7 @@ def bytes_per_stored_fact(non_embedding_bytes: int, n_facts: int) -> float:
 
 
 def _make_record(
-    probe: SyntheticEvalProbe, predicted: str, correct: bool
+    probe: Any, predicted: str, correct: bool
 ) -> dict[str, Any]:
     return {
         "dish_id": probe.dish_id,
@@ -202,6 +211,22 @@ def _summarize(
     }
 
 
+def _should_align_trailing_space(
+    tokenizer: Any, align_trailing_space: bool | None
+) -> bool:
+    if align_trailing_space is not None:
+        if not isinstance(align_trailing_space, bool):
+            raise ValueError(
+                "align_trailing_space must be a bool or None, got "
+                f"{type(align_trailing_space).__name__}"
+            )
+        return align_trailing_space
+    vs = getattr(tokenizer, "vocab_size", 259)
+    if isinstance(vs, bool) or not isinstance(vs, int):
+        vs = 259
+    return vs > 259
+
+
 # ---------------------------------------------------------------------------
 # Cloze scoring (prefix KV-cache)
 # ---------------------------------------------------------------------------
@@ -212,8 +237,24 @@ def _score_cloze_probe(
     tokenizer: Any,
     probe: SyntheticEvalProbe,
     pools: SyntheticPools,
+    align_trailing_space: bool,
 ) -> dict[str, Any]:
-    p_ids = tokenizer.encode(probe.prompt)
+    candidates = tuple(pools.answer_strings(probe.fact_type, probe.eval_lang))
+    if not candidates:
+        raise ValueError("answer pool must be non-empty")
+
+    prompt_eff = probe.prompt
+    candidate_inputs = list(candidates)
+    if (
+        align_trailing_space
+        and probe.prompt.endswith(" ")
+        and len(probe.prompt) > 1
+    ):
+        if all(not c.startswith(" ") for c in candidates):
+            prompt_eff = probe.prompt[:-1]
+            candidate_inputs = [" " + c for c in candidates]
+
+    p_ids = tokenizer.encode(prompt_eff)
     if len(p_ids) < 1:
         raise ValueError("prompt must encode to at least one token")
     context_length = model.config.context_length
@@ -222,10 +263,7 @@ def _score_cloze_probe(
             f"prompt length {len(p_ids)} exceeds context_length {context_length}"
         )
 
-    candidates = tuple(pools.answer_strings(probe.fact_type, probe.eval_lang))
-    if not candidates:
-        raise ValueError("answer pool must be non-empty")
-    cand_ids = [tokenizer.encode(c, add_eos=True) for c in candidates]
+    cand_ids = [tokenizer.encode(c, add_eos=True) for c in candidate_inputs]
     if any(not ids for ids in cand_ids):
         raise ValueError("candidate must encode to at least one token")
 
@@ -286,16 +324,19 @@ def evaluate_cloze(
     tokenizer: Any,
     probes: Sequence[SyntheticEvalProbe],
     pools: SyntheticPools,
+    *,
+    align_trailing_space: bool | None = None,
 ) -> dict[str, Any]:
     """Score cloze probes by selecting the highest log-prob pool answer."""
     probe_list = _validate_probes(probes)
+    align = _should_align_trailing_space(tokenizer, align_trailing_space)
     chances = pools.chance_floor()
     was_training = model.training
     model.eval()
     try:
         with torch.no_grad():
             records = [
-                _score_cloze_probe(model, tokenizer, probe, pools)
+                _score_cloze_probe(model, tokenizer, probe, pools, align)
                 for probe in probe_list
             ]
     finally:
@@ -308,13 +349,27 @@ def evaluate_cloze(
 # ---------------------------------------------------------------------------
 
 
+def _normalize_qa_answer(text: str, lang: str) -> str:
+    """Apply language-aware quantity normalization then answer normalization."""
+    return normalize_answer(normalize_quantity_text(text, lang=lang), lang=lang)
+
+
 def _score_qa_probe(
     model: TransformerLM,
     tokenizer: Any,
-    probe: SyntheticEvalProbe,
+    probe: Any,
     max_new_tokens: int,
+    align_trailing_space: bool,
 ) -> dict[str, Any]:
-    p_ids = tokenizer.encode(probe.prompt)
+    if (
+        align_trailing_space
+        and probe.prompt.endswith(" ")
+        and len(probe.prompt) > 1
+    ):
+        prompt_eff = probe.prompt[:-1]
+    else:
+        prompt_eff = probe.prompt
+    p_ids = tokenizer.encode(prompt_eff)
     if len(p_ids) < 1:
         raise ValueError("prompt must encode to at least one token")
     context_length = model.config.context_length
@@ -336,28 +391,35 @@ def _score_qa_probe(
     if tokenizer.eos_id in new_ids:
         new_ids = new_ids[: new_ids.index(tokenizer.eos_id)]
     predicted = tokenizer.decode(new_ids)
-    correct = normalize_answer(predicted, lang=probe.eval_lang) == normalize_answer(
-        probe.answer, lang=probe.eval_lang
-    )
+    correct = _normalize_qa_answer(
+        predicted, probe.eval_lang
+    ) == _normalize_qa_answer(probe.answer, probe.eval_lang)
     return _make_record(probe, predicted, correct)
 
 
 def evaluate_generative_qa(
     model: TransformerLM,
     tokenizer: Any,
-    probes: Sequence[SyntheticEvalProbe],
+    probes: Sequence[Any],
     *,
     max_new_tokens: int = 32,
+    align_trailing_space: bool | None = None,
 ) -> dict[str, Any]:
-    """Run greedy generative QA and score normalized exact matches."""
+    """Run greedy generative QA and score normalized exact matches.
+
+    Supports both ``SyntheticEvalProbe`` and ``NaturalEvalProbe``-style probes
+    exposing ``(dish_id, fact_type, eval_lang, lang_condition,
+    exposure_bucket, prompt, answer)``.
+    """
     probe_list = _validate_probes(probes)
     _require_int("max_new_tokens", max_new_tokens, minimum=1)
+    align = _should_align_trailing_space(tokenizer, align_trailing_space)
     was_training = model.training
     model.eval()
     try:
         with torch.no_grad():
             records = [
-                _score_qa_probe(model, tokenizer, probe, max_new_tokens)
+                _score_qa_probe(model, tokenizer, probe, max_new_tokens, align)
                 for probe in probe_list
             ]
     finally:
@@ -445,3 +507,342 @@ def inspect_routing(
             lang: layer_stats(by_lang[lang]) for lang in sorted(by_lang)
         },
     }
+
+
+# ---------------------------------------------------------------------------
+# Paired bootstrap CI, cross-seed summary, cross-lingual slices
+# ---------------------------------------------------------------------------
+
+
+def _coerce_real_sequence(
+    name: str, values: object, *, allow_bool: bool
+) -> list[float]:
+    """Validate a non-empty iterable of finite real numbers."""
+    if values is None or isinstance(values, (str, bytes, bytearray)):
+        raise ValueError(f"{name} must be a non-empty sequence of real numbers")
+    try:
+        items = list(values)  # type: ignore[arg-type]
+    except TypeError as exc:
+        raise ValueError(
+            f"{name} must be a non-empty sequence of real numbers"
+        ) from exc
+    if not items:
+        raise ValueError(f"{name} must be non-empty")
+    coerced: list[float] = []
+    for item in items:
+        if isinstance(item, bool):
+            if not allow_bool:
+                raise ValueError(
+                    f"{name} entries must be real numbers, got {item!r}"
+                )
+            coerced.append(float(item))
+            continue
+        if item is None or isinstance(item, (str, bytes, bytearray, complex)):
+            raise ValueError(f"{name} entries must be real numbers, got {item!r}")
+        try:
+            value = float(item)
+        except (OverflowError, TypeError, ValueError):
+            raise ValueError(
+                f"{name} entries must be finite real numbers, got {item!r}"
+            ) from None
+        if not math.isfinite(value):
+            raise ValueError(f"{name} entries must be finite, got {item!r}")
+        coerced.append(value)
+    return coerced
+
+
+def paired_bootstrap_ci(
+    scores_a: Sequence[float | int | bool],
+    scores_b: Sequence[float | int | bool] | None = None,
+    *,
+    n_resamples: int = 2000,
+    ci: float = 0.95,
+    seed: int = 0,
+    cluster_ids: Sequence[Any] | None = None,
+) -> dict[str, Any]:
+    """Bootstrap CI for the mean of ``scores_a`` or paired difference.
+
+    Item pairing is preserved by resampling shared indices (or clusters) for
+    the paired difference ``scores_a - scores_b``. When ``cluster_ids`` is
+    given, whole clusters are resampled with replacement and the resample mean
+    is the size-weighted mean of the selected clusters.
+    """
+    a_list = _coerce_real_sequence("scores_a", scores_a, allow_bool=True)
+    n = len(a_list)
+    a = np.asarray(a_list, dtype=np.float64)
+    if scores_b is not None:
+        b_list = _coerce_real_sequence("scores_b", scores_b, allow_bool=True)
+        if len(b_list) != n:
+            raise ValueError("scores_a and scores_b must have the same length")
+        b = np.asarray(b_list, dtype=np.float64)
+        vals = a - b
+    else:
+        b = None
+        vals = a
+
+    n_resamples_value = _require_int("n_resamples", n_resamples, minimum=100)
+    ci_value = _require_finite_float("ci", ci)
+    if not 0.0 < ci_value < 1.0:
+        raise ValueError(f"ci must lie in (0, 1), got {ci_value}")
+    seed_value = _require_int("seed", seed, minimum=0)
+
+    clusters: dict[Any, list[int]] | None = None
+    if cluster_ids is not None:
+        if isinstance(cluster_ids, (str, bytes, bytearray)):
+            raise ValueError("cluster_ids must be a sequence")
+        try:
+            cluster_list = list(cluster_ids)
+        except TypeError as exc:
+            raise ValueError("cluster_ids must be a sequence") from exc
+        if len(cluster_list) != n:
+            raise ValueError(
+                "cluster_ids must have the same length as scores_a"
+            )
+        clusters = {}
+        for idx, cluster_id in enumerate(cluster_list):
+            try:
+                clusters.setdefault(cluster_id, []).append(idx)
+            except TypeError as exc:
+                raise ValueError("cluster_ids entries must be hashable") from exc
+    n_clusters = len(clusters) if clusters is not None else None
+
+    if scores_b is not None and np.array_equal(a, b):
+        return {
+            "mean": 0.0,
+            "ci_low": 0.0,
+            "ci_high": 0.0,
+            "half_width": 0.0,
+            "n_items": n,
+            "n_clusters": n_clusters,
+            "n_resamples": n_resamples_value,
+            "ci": ci_value,
+        }
+
+    rng = np.random.default_rng(seed_value)
+    if clusters is None:
+        indices = rng.integers(0, n, size=(n_resamples_value, n))
+        boot_means = vals[indices].mean(axis=1)
+    else:
+        cluster_sums = np.asarray(
+            [vals[idxs].sum() for idxs in clusters.values()], dtype=np.float64
+        )
+        cluster_sizes = np.asarray(
+            [len(idxs) for idxs in clusters.values()], dtype=np.float64
+        )
+        chosen = rng.integers(
+            0, n_clusters, size=(n_resamples_value, n_clusters)
+        )
+        boot_means = cluster_sums[chosen].sum(axis=1) / cluster_sizes[chosen].sum(
+            axis=1
+        )
+
+    alpha = (1.0 - ci_value) / 2.0
+    ci_low = float(np.quantile(boot_means, alpha))
+    ci_high = float(np.quantile(boot_means, 1.0 - alpha))
+    mean = float(vals.mean())
+    return {
+        "mean": mean,
+        "ci_low": ci_low,
+        "ci_high": ci_high,
+        "half_width": 0.5 * (ci_high - ci_low),
+        "n_items": n,
+        "n_clusters": n_clusters,
+        "n_resamples": n_resamples_value,
+        "ci": ci_value,
+    }
+
+
+def summarize_across_seeds(per_seed_values: Sequence[float]) -> dict[str, float]:
+    """Summarize per-seed metrics with exact mean and sample SD."""
+    values = _coerce_real_sequence(
+        "per_seed_values", per_seed_values, allow_bool=False
+    )
+    n = len(values)
+    scale = max(abs(value) for value in values)
+    if scale == 0.0:
+        mean = 0.0
+        sd = 0.0
+    else:
+        scaled = [value / scale for value in values]
+        mean_s = math.fsum(scaled) / n
+        mean = mean_s * scale
+        if n >= 2:
+            var_s = math.fsum((s - mean_s) ** 2 for s in scaled) / (n - 1)
+            sd = math.sqrt(max(0.0, var_s)) * scale
+        else:
+            sd = 0.0
+    if not math.isfinite(mean) or not math.isfinite(sd):
+        raise ValueError("values exceed finite float64 range")
+    return {
+        "n_seeds": n,
+        "mean": mean,
+        "sd": sd,
+        "min": min(values),
+        "max": max(values),
+    }
+
+
+def cross_lingual_matrix(
+    predictions: Sequence[dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Partition predictions into ``"<lang_condition>-><eval_lang>"`` cells."""
+    if predictions is None or isinstance(predictions, (str, bytes, bytearray)):
+        raise ValueError("predictions must be an iterable of mappings")
+    try:
+        pred_list = list(predictions)
+    except TypeError as exc:
+        raise ValueError("predictions must be an iterable of mappings") from exc
+    buckets: dict[str, list[int]] = {}
+    for prediction in pred_list:
+        if not isinstance(prediction, Mapping):
+            raise ValueError("predictions entries must be mappings")
+        for key in ("lang_condition", "eval_lang", "correct"):
+            if key not in prediction:
+                raise ValueError(f"prediction missing key {key!r}")
+        lang_condition = prediction["lang_condition"]
+        eval_lang = prediction["eval_lang"]
+        correct = prediction["correct"]
+        if not isinstance(lang_condition, str) or not lang_condition:
+            raise ValueError("prediction lang_condition must be a non-empty str")
+        if not isinstance(eval_lang, str) or not eval_lang:
+            raise ValueError("prediction eval_lang must be a non-empty str")
+        if not isinstance(correct, bool):
+            raise ValueError("prediction correct must be a bool")
+        key = f"{lang_condition}->{eval_lang}"
+        counts = buckets.setdefault(key, [0, 0])
+        counts[1] += 1
+        if correct:
+            counts[0] += 1
+    return {
+        key: {
+            "correct": buckets[key][0],
+            "total": buckets[key][1],
+            "acc": buckets[key][0] / buckets[key][1],
+        }
+        for key in sorted(buckets)
+    }
+
+
+# ---------------------------------------------------------------------------
+# Frozen evaluation manifest
+# ---------------------------------------------------------------------------
+
+_SYNTHETIC_MANIFEST_FIELDS = (
+    "dish_id",
+    "eval_lang",
+    "fact_type",
+    "exposure_bucket",
+    "lang_condition",
+    "prompt",
+    "answer",
+)
+_NATURAL_MANIFEST_FIELDS = (
+    "dish_id",
+    "family_id",
+    "eval_lang",
+    "fact_type",
+    "subject",
+    "prompt",
+    "normalized_answer",
+)
+
+
+def _canonical_json(value: Any) -> str:
+    try:
+        return json.dumps(
+            value, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+        )
+    except TypeError as exc:
+        raise ValueError(
+            f"probe fields must be JSON-serializable: {exc}"
+        ) from exc
+
+
+def _sha256_canonical(value: Any) -> str:
+    return hashlib.sha256(_canonical_json(value).encode("utf-8")).hexdigest()
+
+
+def _probe_field(probe: Any, field: str) -> Any:
+    if isinstance(probe, Mapping):
+        if field not in probe:
+            raise ValueError(f"probe mapping missing field {field!r}")
+        return probe[field]
+    try:
+        return getattr(probe, field)
+    except AttributeError:
+        raise ValueError(
+            f"probe {type(probe).__name__} missing attribute {field!r}"
+        ) from None
+
+
+def _canonical_records(
+    probes: object, fields: tuple[str, ...], *, name: str
+) -> list[dict[str, Any]]:
+    if probes is None or isinstance(probes, (str, bytes, bytearray)):
+        raise ValueError(f"{name} must be a sequence of probes")
+    try:
+        probe_list = list(probes)  # type: ignore[arg-type]
+    except TypeError as exc:
+        raise ValueError(f"{name} must be a sequence of probes") from exc
+    records = [
+        {field: _probe_field(probe, field) for field in fields}
+        for probe in probe_list
+    ]
+    records.sort(key=_canonical_json)
+    return records
+
+
+def build_frozen_eval_manifest(
+    synthetic_corpus: Any,
+    natural_eval_sets: dict[str, Sequence[Any]] | None = None,
+    *,
+    synthetic_dev_dishes_per_bucket: int = 0,
+) -> dict[str, Any]:
+    """Build deterministic per-split hashes and an overall manifest hash."""
+    dev_per_bucket = _require_int(
+        "synthetic_dev_dishes_per_bucket",
+        synthetic_dev_dishes_per_bucket,
+        minimum=0,
+    )
+    try:
+        eval_probes = synthetic_corpus.eval_probes
+    except AttributeError:
+        raise ValueError("synthetic_corpus must provide eval_probes") from None
+    if not isinstance(eval_probes, Mapping) or not eval_probes:
+        raise ValueError("synthetic_corpus.eval_probes must be a non-empty mapping")
+
+    synthetic_manifest: dict[str, Any] = {}
+    for split in sorted(eval_probes, key=str):
+        records = _canonical_records(
+            eval_probes[split],
+            _SYNTHETIC_MANIFEST_FIELDS,
+            name=f"synthetic eval split {split!r}",
+        )
+        synthetic_manifest[str(split)] = {
+            "count": len(records),
+            "sha256": _sha256_canonical(records),
+        }
+
+    natural_manifest: dict[str, Any] = {}
+    if natural_eval_sets is not None:
+        if not isinstance(natural_eval_sets, Mapping):
+            raise ValueError("natural_eval_sets must be a mapping of split -> probes")
+        for split in sorted(natural_eval_sets, key=str):
+            records = _canonical_records(
+                natural_eval_sets[split],
+                _NATURAL_MANIFEST_FIELDS,
+                name=f"natural eval split {split!r}",
+            )
+            natural_manifest[str(split)] = {
+                "count": len(records),
+                "sha256": _sha256_canonical(records),
+            }
+
+    payload: dict[str, Any] = {
+        "synthetic": synthetic_manifest,
+        "natural": natural_manifest,
+        "synthetic_dev_dishes_per_bucket": dev_per_bucket,
+    }
+    manifest = dict(payload)
+    manifest["manifest_sha256"] = _sha256_canonical(payload)
+    return manifest

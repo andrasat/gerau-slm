@@ -7,6 +7,8 @@ This module implements the "natural corpus" side of the Phase 1 plan:
 * Family-disjoint, stratified 5-way splits (Train+SFT / Seen / Unseen).
 * Tokenizer-training corpus extraction that never touches unseen splits.
 * Split decontamination checks (family, hash, and evaluation-text leakage).
+* Consensus fact extraction, SFT/eval probe construction, and seen-only
+  pretraining sequence packing (Step 5).
 
 All operations are deterministic for a given seed and input ordering and are
 CPU-only.
@@ -18,19 +20,27 @@ import hashlib
 import math
 import random
 import re
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from slm.data import pack_sequences
+
 __all__ = [
     "NATURAL_SPLITS",
     "NaturalDoc",
+    "NaturalFact",
+    "NaturalEvalProbe",
     "normalize_family_key",
     "normalize_quantity_text",
     "deduplicate_and_group_families",
     "build_family_splits",
     "tokenizer_training_corpus",
     "check_split_decontamination",
+    "extract_natural_facts",
+    "build_natural_sft_and_eval",
+    "build_natural_pretrain_dataset",
 ]
 
 NATURAL_SPLITS: tuple[str, ...] = (
@@ -72,6 +82,8 @@ _ID_COMMA_DECIMAL_RE = re.compile(r"(?<![\d.,])(\d+),(\d+)(?!\d|[.,]\d)")
 _EN_COMMA_THOUSANDS_RE = re.compile(
     r"(?<![\d,])(\d{1,3}(?:,\d{3})+(?:\.\d+)?)(?!\d)"
 )
+# Single-dot decimal numbers only, so dates like "28.12.2026" are skipped.
+_SINGLE_DOT_DECIMAL_RE = re.compile(r"(?<![\d.])(\d+)\.(\d+)(?![\d.])")
 
 _HSPACE_RE = re.compile(r"[ \t]+")
 _WS_RE = re.compile(r"\s+")
@@ -226,6 +238,14 @@ def normalize_quantity_text(text: str, *, lang: str) -> str:
 
     result = _MIXED_FRACTION_RE.sub(_replace_mixed_fraction, result)
     result = _SIMPLE_FRACTION_RE.sub(_replace_simple_fraction, result)
+
+    # Strip redundant trailing zeros from single-dot decimals: "1.500" ->
+    # "1.5", "1.0" -> "1". Runs after separator and fraction conversion so ID
+    # dot-thousands like "1.000" have already become "1000".
+    def _strip_decimal_zeros(match: re.Match[str]) -> str:
+        return _strip_id_decimal(match.group(1), match.group(2))
+
+    result = _SINGLE_DOT_DECIMAL_RE.sub(_strip_decimal_zeros, result)
 
     result = _HSPACE_RE.sub(" ", result).strip()
     return result
@@ -646,3 +666,610 @@ def check_split_decontamination(
         "hash_overlap_count": hash_overlap_count,
         "eval_overlap_count": eval_overlap_count,
     }
+
+
+# ---------------------------------------------------------------------------
+# Step 5: consensus fact extraction, SFT/eval construction, pretrain packing
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class NaturalFact:
+    """A consensus-extracted fact from a natural-corpus recipe family."""
+
+    fact_id: str
+    family_id: str
+    dish: str
+    source: str
+    lang: str
+    fact_type: str  # "ingredient_quantity", "cook_time", "origin_region"
+    subject: str  # ingredient name or ""
+    answer: str
+    normalized_answer: str
+    split: str
+
+
+@dataclass(frozen=True)
+class NaturalEvalProbe:
+    """One evaluation prompt/answer probe for a natural-corpus fact."""
+
+    dish_id: str
+    family_id: str
+    dish: str
+    split: str
+    eval_lang: str
+    fact_type: str
+    subject: str
+    prompt: str
+    answer: str
+    normalized_answer: str
+    lang_condition: str
+    exposure_bucket: int = 0
+
+
+_INCLUDED_SPLITS: tuple[str, ...] = _TOKENIZER_INCLUDED_SPLITS
+
+_VULGAR_FRACTION_CLASS = "½¼¾⅓⅔⅛⅜⅝⅞"
+_QTY_PATTERN = (
+    rf"(?:\d+[ \t]+\d+/\d+|\d+[ \t]*[{_VULGAR_FRACTION_CLASS}]|"
+    rf"[{_VULGAR_FRACTION_CLASS}]|\d+/\d+|\d+(?:[.,]\d+)?)"
+)
+_UNIT_PATTERN = (
+    r"(?:sendok[ \t]+teh|sendok[ \t]+makan|tablespoons?|teaspoons?|slices?|"
+    r"pounds?|cups?|grams?|gr|kg|ml|liter|sdt|sdm|butir|buah|siung|lembar|"
+    r"batang|potong|tbsp|tsp|oz|lb|g|l)"
+)
+_MEASURE_RE = re.compile(
+    rf"(?<![\w.,])(?P<qty>{_QTY_PATTERN})[ \t]*(?P<unit>{_UNIT_PATTERN})\b",
+    re.IGNORECASE,
+)
+
+_SUBJECT_STOP_KEYWORD_RE = re.compile(
+    r"(?i)\b(?:kategori|asal|waktu|tingkat[ \t]+kesulitan|bahan(?:-bahan)?|"
+    r"langkah|cara[ \t]+(?:memasak|membuat)|time|cooking[ \t]+time|"
+    r"prep(?:[ \t]+time)?|baking(?:[ \t]+time)?|instructions?|serves?|"
+    r"category|origin|region|ingredients?)[ \t]*:"
+)
+_SUBJECT_DELIMITER_RE = re.compile(r"[;,\[\]\(\)]|[ \t][-–—][ \t]+")
+
+_ID_COOK_TIME_RE = re.compile(
+    r"\bWaktu[ \t]*:[ \t]*(?P<qty>\d+(?:[.,]\d+)?)[ \t]*"
+    r"(?P<unit>menit|jam)\b",
+    re.IGNORECASE,
+)
+_EN_COOK_TIME_RE = re.compile(
+    r"\b(?:Time|Cooking[ \t]+time|Cook[ \t]+time|Prep(?:[ \t]+time)?|"
+    r"Baking(?:[ \t]+time)?)[ \t]*:[ \t]*(?P<qty>\d+(?:[.,]\d+)?)[ \t]*"
+    r"(?P<unit>minutes?|mins?|hours?|hrs?)\b",
+    re.IGNORECASE,
+)
+_ID_ORIGIN_RE = re.compile(
+    r"\bAsal[ \t]*:[ \t]*(?P<region>[A-Za-z0-9][A-Za-z0-9 /\-]*)",
+    re.IGNORECASE,
+)
+_EN_ORIGIN_RE = re.compile(
+    r"\b(?:Origin|Region)[ \t]*:[ \t]*(?P<region>[A-Za-z0-9][A-Za-z0-9 /\-]*)",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class _FactCandidate:
+    fact_type: str
+    subject: str
+    answer: str
+    normalized_answer: str
+    dish: str
+    source: str
+    doc_id: str
+    lang: str
+
+
+def _require_nonnegative_int(name: str, value: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name} must be a non-negative int, got {value!r}")
+    return value
+
+
+def _require_positive_int(name: str, value: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be a positive int, got {value!r}")
+    return value
+
+
+def _clean_ingredient_subject(raw_tail: str) -> str:
+    newline = raw_tail.find("\n")
+    if newline != -1:
+        raw_tail = raw_tail[:newline]
+    keyword_match = _SUBJECT_STOP_KEYWORD_RE.search(raw_tail)
+    if keyword_match:
+        raw_tail = raw_tail[: keyword_match.start()]
+    delimiter = _SUBJECT_DELIMITER_RE.search(raw_tail)
+    if delimiter:
+        raw_tail = raw_tail[: delimiter.start()]
+    next_measure = _MEASURE_RE.search(raw_tail)
+    if next_measure:
+        raw_tail = raw_tail[: next_measure.start()]
+
+    subject = _WS_RE.sub(" ", raw_tail).strip().strip(".,;:-–—'\"")
+    if subject.lower().startswith("of "):
+        subject = subject[3:].strip()
+    subject = subject.lower()
+    if not 2 <= len(subject) <= 40:
+        return ""
+    if not re.fullmatch(r"[a-zà-ÿ][a-zà-ÿ' -]*", subject):
+        return ""
+    return subject
+
+
+def _extract_doc_candidates(doc: NaturalDoc) -> list[_FactCandidate]:
+    candidates: list[_FactCandidate] = []
+    text = doc.text
+    lang = doc.lang
+
+    cook_re = _ID_COOK_TIME_RE if lang == "id" else _EN_COOK_TIME_RE
+    cook_match = cook_re.search(text)
+    if cook_match:
+        qty = normalize_quantity_text(cook_match.group("qty"), lang=lang)
+        unit_raw = cook_match.group("unit").lower()
+        if unit_raw == "menit":
+            answer = f"{qty} menit"
+        elif unit_raw == "jam":
+            answer = f"{qty} jam"
+        elif unit_raw.startswith("hour") or unit_raw.startswith("hr"):
+            answer = f"{qty} hours"
+        else:
+            answer = f"{qty} minutes"
+        normalized_answer = normalize_quantity_text(answer, lang=lang)
+        candidates.append(
+            _FactCandidate(
+                fact_type="cook_time",
+                subject="",
+                answer=answer,
+                normalized_answer=normalized_answer,
+                dish=doc.title,
+                source=doc.source,
+                doc_id=doc.doc_id,
+                lang=lang,
+            )
+        )
+
+    origin_re = _ID_ORIGIN_RE if lang == "id" else _EN_ORIGIN_RE
+    origin_match = origin_re.search(text)
+    if origin_match:
+        region = _WS_RE.sub(" ", origin_match.group("region")).strip(" .;,-")
+        if 2 <= len(region) <= 40 and any(ch.isalpha() for ch in region):
+            candidates.append(
+                _FactCandidate(
+                    fact_type="origin_region",
+                    subject="",
+                    answer=region,
+                    normalized_answer=normalize_quantity_text(region, lang=lang),
+                    dish=doc.title,
+                    source=doc.source,
+                    doc_id=doc.doc_id,
+                    lang=lang,
+                )
+            )
+
+    for match in _MEASURE_RE.finditer(text):
+        subject = _clean_ingredient_subject(text[match.end() :])
+        if not subject:
+            continue
+        qty = normalize_quantity_text(match.group("qty"), lang=lang)
+        unit = _WS_RE.sub(" ", match.group("unit").lower())
+        answer = f"{qty} {unit}"
+        normalized_answer = normalize_quantity_text(answer, lang=lang)
+        candidates.append(
+            _FactCandidate(
+                fact_type="ingredient_quantity",
+                subject=subject,
+                answer=answer,
+                normalized_answer=normalized_answer,
+                dish=doc.title,
+                source=doc.source,
+                doc_id=doc.doc_id,
+                lang=lang,
+            )
+        )
+
+    return candidates
+
+
+def extract_natural_facts(
+    splits: dict[str, Sequence[NaturalDoc]],
+    family_map: dict[str, str],
+    *,
+    min_consensus: float = 0.80,
+    max_train_facts: int = 1000,
+    seed: int = 0,
+) -> tuple[dict[str, list[NaturalFact]], dict[str, Any]]:
+    """Extract consensus facts from structured recipe docs per family/language.
+
+    Candidate facts are clustered by ``(split, family_id, lang, fact_type,
+    subject_norm)`` and retained only when the most frequent normalized answer
+    reaches ``min_consensus`` and is a strict unique majority. Train+SFT facts
+    are deterministically capped at ``max_train_facts``.
+    """
+    if (
+        isinstance(min_consensus, bool)
+        or not isinstance(min_consensus, (int, float))
+        or not math.isfinite(float(min_consensus))
+        or not (0.5 <= float(min_consensus) <= 1.0)
+    ):
+        raise ValueError(
+            f"min_consensus must be in [0.5, 1.0], got {min_consensus!r}"
+        )
+    min_consensus_f = float(min_consensus)
+    max_train_facts = _require_positive_int("max_train_facts", max_train_facts)
+    seed = _require_nonnegative_int("seed", seed)
+
+    split_names = [s for s in NATURAL_SPLITS if s in splits]
+    split_names.extend(s for s in splits if s not in NATURAL_SPLITS)
+
+    clusters: dict[tuple[str, str, str, str, str], list[_FactCandidate]] = {}
+    candidates_extracted = 0
+    for split in split_names:
+        docs = sorted(
+            splits.get(split, ()), key=lambda d: (d.source, d.doc_id)
+        )
+        for doc in docs:
+            if doc.kind != "recipe":
+                continue
+            if doc.doc_id not in family_map:
+                raise ValueError(
+                    f"family_map missing family_id for {doc.doc_id!r}"
+                )
+            family_id = family_map[doc.doc_id]
+            for candidate in _extract_doc_candidates(doc):
+                candidates_extracted += 1
+                key = (
+                    split,
+                    family_id,
+                    candidate.lang,
+                    candidate.fact_type,
+                    candidate.subject,
+                )
+                clusters.setdefault(key, []).append(candidate)
+
+    facts_by_split: dict[str, list[NaturalFact]] = {
+        split: [] for split in split_names
+    }
+    consensus_kept = 0
+    ambiguous_discarded = 0
+    kept_agreements: list[float] = []
+
+    for key in sorted(clusters):
+        split, family_id, lang, fact_type, subject = key
+        members = clusters[key]
+        answer_counts = Counter(c.normalized_answer for c in members)
+        ranked = sorted(
+            answer_counts.items(), key=lambda item: (-item[1], item[0])
+        )
+        top_answer, top_count = ranked[0]
+        second_count = ranked[1][1] if len(ranked) > 1 else 0
+        total_count = len(members)
+        agreement = top_count / total_count
+        unique_majority = top_count > second_count or total_count == 1
+        if agreement < min_consensus_f or not unique_majority:
+            ambiguous_discarded += 1
+            continue
+
+        winners = sorted(
+            (
+                c
+                for c in members
+                if c.normalized_answer == top_answer
+            ),
+            key=lambda c: (c.source, c.doc_id),
+        )
+        representative = winners[0]
+        subject_slug = subject or "none"
+        fact_id = (
+            f"{split}:{family_id}:{lang}:{fact_type}:{subject_slug}"
+        )
+        facts_by_split[split].append(
+            NaturalFact(
+                fact_id=fact_id,
+                family_id=family_id,
+                dish=representative.dish,
+                source=representative.source,
+                lang=lang,
+                fact_type=fact_type,
+                subject=subject,
+                answer=representative.answer,
+                normalized_answer=top_answer,
+                split=split,
+            )
+        )
+        consensus_kept += 1
+        kept_agreements.append(agreement)
+
+    for split in list(facts_by_split):
+        facts_by_split[split].sort(key=lambda f: f.fact_id)
+
+    train_facts = facts_by_split.get("train_sft", [])
+    if len(train_facts) > max_train_facts:
+        rng = random.Random(seed)
+        ordered = sorted(train_facts, key=lambda f: f.fact_id)
+        rng.shuffle(ordered)
+        facts_by_split["train_sft"] = sorted(
+            ordered[:max_train_facts], key=lambda f: f.fact_id
+        )
+
+    stats: dict[str, Any] = {
+        "candidates_extracted": candidates_extracted,
+        "clusters_total": len(clusters),
+        "consensus_kept": consensus_kept,
+        "ambiguous_discarded": ambiguous_discarded,
+        "oracle_agreement_ceiling": (
+            sum(kept_agreements) / len(kept_agreements)
+            if kept_agreements
+            else 0.0
+        ),
+        "counts_by_split": {
+            split: len(facts) for split, facts in facts_by_split.items()
+        },
+        "min_consensus": min_consensus_f,
+        "max_train_facts": max_train_facts,
+        "seed": seed,
+    }
+    return facts_by_split, stats
+
+
+def _resolve_template_families(
+    eval_templates: dict[str, Any],
+) -> dict[str, Any]:
+    if not isinstance(eval_templates, dict):
+        raise ValueError(
+            "eval_templates must be a dict, "
+            f"got {type(eval_templates).__name__}"
+        )
+    families = eval_templates.get("families", eval_templates)
+    if not isinstance(families, dict):
+        raise ValueError("eval_templates['families'] must be a dict")
+    for family in ("sft", "dev", "test"):
+        if family not in families or not isinstance(families[family], dict):
+            raise ValueError(f"eval_templates missing template family {family!r}")
+    return families
+
+
+def _select_prompt(
+    family_templates: dict[str, Any],
+    fact: NaturalFact,
+    rng: random.Random,
+) -> str:
+    by_lang = family_templates.get(fact.lang)
+    if not isinstance(by_lang, dict):
+        raise ValueError(
+            f"templates missing language {fact.lang!r} for family"
+        )
+    variants = by_lang.get(fact.fact_type)
+    if isinstance(variants, str):
+        variants = [variants]
+    if not variants:
+        raise ValueError(
+            f"templates missing fact_type {fact.fact_type!r} for {fact.lang!r}"
+        )
+    template = variants[rng.randrange(len(variants))]
+    return template.format(dish=fact.dish, ingredient=fact.subject)
+
+
+def build_natural_sft_and_eval(
+    facts_by_split: dict[str, Sequence[NaturalFact]],
+    eval_templates: dict[str, Any],
+    *,
+    seed: int = 0,
+) -> tuple[
+    tuple[tuple[str, str, str, str], ...],
+    dict[str, tuple[NaturalEvalProbe, ...]],
+]:
+    """Build SFT tuples from train_sft facts and eval probes from dev/test."""
+    seed = _require_nonnegative_int("seed", seed)
+    families = _resolve_template_families(eval_templates)
+
+    sft_rng = random.Random(seed)
+    sft_pairs: list[tuple[str, str, str, str]] = []
+    train_facts = sorted(
+        facts_by_split.get("train_sft", ()), key=lambda f: f.fact_id
+    )
+    for fact in train_facts:
+        prompt = _select_prompt(families["sft"], fact, sft_rng)
+        sft_pairs.append((fact.family_id, fact.lang, prompt, fact.answer))
+
+    eval_rng = random.Random(f"{seed}:eval")
+    eval_probes: dict[str, tuple[NaturalEvalProbe, ...]] = {}
+    split_to_family = (
+        ("dev_seen", "dev"),
+        ("dev_unseen", "dev"),
+        ("test_seen", "test"),
+        ("test_unseen", "test"),
+    )
+    for split, family in split_to_family:
+        split_facts = sorted(
+            facts_by_split.get(split, ()), key=lambda f: f.fact_id
+        )
+        probes: list[NaturalEvalProbe] = []
+        for fact in split_facts:
+            prompt = _select_prompt(families[family], fact, eval_rng)
+            probes.append(
+                NaturalEvalProbe(
+                    dish_id=fact.family_id,
+                    family_id=fact.family_id,
+                    dish=fact.dish,
+                    split=split,
+                    eval_lang=fact.lang,
+                    fact_type=fact.fact_type,
+                    subject=fact.subject,
+                    prompt=prompt,
+                    answer=fact.answer,
+                    normalized_answer=fact.normalized_answer,
+                    lang_condition=fact.lang,
+                    exposure_bucket=0,
+                )
+            )
+        eval_probes[split] = tuple(probes)
+
+    return tuple(sft_pairs), eval_probes
+
+
+def build_natural_pretrain_dataset(
+    splits: dict[str, Sequence[NaturalDoc]],
+    tokenizer: Any,
+    *,
+    context_length: int = 256,
+    token_budget: int = 10_000_000,
+    seed: int = 0,
+) -> tuple[tuple[Any, ...], dict[str, Any]]:
+    """Build exact-budget packed pretraining sequences from seen natural docs.
+
+    Only ``train_sft``, ``dev_seen``, and ``test_seen`` raw texts are eligible;
+    ``dev_unseen`` and ``test_unseen`` are always excluded. Eligible EN/ID docs
+    are encoded once, then cycled through shuffled per-language bags into an
+    interleaved ~50/50 token stream before packing.
+    """
+    context_length = _require_positive_int("context_length", context_length)
+    if (
+        isinstance(token_budget, bool)
+        or not isinstance(token_budget, int)
+        or token_budget < 1
+    ):
+        raise ValueError(
+            f"token_budget must be a positive int, got {token_budget!r}"
+        )
+    seed = _require_nonnegative_int("seed", seed)
+    if token_budget < context_length:
+        raise ValueError("token_budget must be >= context_length")
+    if token_budget % context_length != 0:
+        raise ValueError("token_budget must be divisible by context_length")
+
+    docs_by_lang: dict[str, list[NaturalDoc]] = {"en": [], "id": []}
+    for split in _INCLUDED_SPLITS:
+        for doc in splits.get(split, ()):
+            if doc.lang in docs_by_lang:
+                docs_by_lang[doc.lang].append(doc)
+    for lang in ("en", "id"):
+        docs_by_lang[lang].sort(
+            key=lambda d: (d.source, d.doc_id, d.text_sha256)
+        )
+
+    encoded_by_lang: dict[str, list[tuple[str, list[int]]]] = {
+        "en": [],
+        "id": [],
+    }
+    unique_tokens = {"en": 0, "id": 0}
+    doc_counts = {"en": 0, "id": 0}
+    for lang in ("en", "id"):
+        for doc in docs_by_lang[lang]:
+            ids = list(tokenizer.encode(doc.text, add_eos=True))
+            if not ids:
+                continue
+            kind = "recipe" if doc.kind == "recipe" else "general"
+            encoded_by_lang[lang].append((kind, ids))
+            unique_tokens[lang] += len(ids)
+            doc_counts[lang] += 1
+
+    present_langs = [
+        lang for lang in ("en", "id") if encoded_by_lang[lang]
+    ]
+    if not present_langs:
+        raise ValueError(
+            "no eligible seen documents available for pretraining"
+        )
+
+    target_tokens = token_budget + 1
+    quotas: dict[str, int] = {"en": 0, "id": 0}
+    if len(present_langs) == 2:
+        quotas["en"] = target_tokens // 2
+        quotas["id"] = target_tokens - quotas["en"]
+    else:
+        quotas[present_langs[0]] = target_tokens
+
+    eos_id = tokenizer.eos_id
+
+    def _fill_lang(
+        lang: str, quota: int, lang_index: int
+    ) -> list[tuple[str, str, list[int]]]:
+        entries = encoded_by_lang[lang]
+        if quota <= 0 or not entries:
+            return []
+        rng = random.Random(f"{seed}:{lang_index}:{lang}")
+        chunks: list[tuple[str, str, list[int]]] = []
+        bag: list[tuple[str, list[int]]] = []
+        total = 0
+        while total < quota:
+            if not bag:
+                bag = list(entries)
+                rng.shuffle(bag)
+            kind, ids = bag.pop()
+            remaining = quota - total
+            take = min(len(ids), remaining)
+            chunk = ids[:take]
+            if take < len(ids) and chunk[-1] != eos_id:
+                chunk[-1] = eos_id
+            chunks.append((lang, kind, chunk))
+            total += take
+        return chunks
+
+    en_chunks = _fill_lang("en", quotas["en"], 0)
+    id_chunks = _fill_lang("id", quotas["id"], 1)
+
+    streams: list[tuple[str, str, list[int]]] = []
+    for index in range(max(len(en_chunks), len(id_chunks))):
+        if index < len(en_chunks):
+            streams.append(en_chunks[index])
+        if index < len(id_chunks):
+            streams.append(id_chunks[index])
+
+    normalized_streams: list[tuple[str, str, list[int]]] = []
+    for lang, kind, chunk in streams:
+        if not chunk:
+            continue
+        if chunk[-1] != eos_id:
+            chunk = [*chunk, eos_id]
+        normalized_streams.append((lang, kind, chunk))
+
+    packed = pack_sequences(
+        [chunk for _, _, chunk in normalized_streams],
+        context_length=context_length,
+        eos_id=eos_id,
+    )
+    n_sequences = token_budget // context_length
+    packed = packed[:n_sequences]
+
+    en_tokens = 0
+    id_tokens = 0
+    recipe_tokens = 0
+    general_tokens = 0
+    budget_left = token_budget
+    for lang, kind, chunk in normalized_streams:
+        if budget_left <= 0:
+            break
+        take = min(len(chunk), budget_left)
+        if lang == "en":
+            en_tokens += take
+        else:
+            id_tokens += take
+        if kind == "recipe":
+            recipe_tokens += take
+        else:
+            general_tokens += take
+        budget_left -= take
+
+    stats: dict[str, Any] = {
+        "context_length": context_length,
+        "token_budget": token_budget,
+        "total_tokens": len(packed) * context_length,
+        "n_sequences": len(packed),
+        "en_tokens": en_tokens,
+        "id_tokens": id_tokens,
+        "recipe_tokens": recipe_tokens,
+        "general_tokens": general_tokens,
+        "unique_en_tokens": unique_tokens["en"],
+        "unique_id_tokens": unique_tokens["id"],
+        "doc_counts": doc_counts,
+        "included_splits": list(_INCLUDED_SPLITS),
+        "excluded_splits": list(_TOKENIZER_EXCLUDED_SPLITS),
+        "seed": seed,
+    }
+    return packed, stats

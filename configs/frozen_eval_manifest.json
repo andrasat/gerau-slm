@@ -1,0 +1,51 @@
+{
+  "manifest_version": "1.0",
+  "generated_by": "scripts/step5_dense_eval.py",
+  "synthetic_corpus_config_hash": "3b2aae4f77bb845db0e72cd88ef2fe10606b8306ece41d47b0c9941360bd5132",
+  "natural_fact_params": {
+    "min_consensus": 0.8,
+    "max_train_facts": 1000,
+    "jaccard_threshold": 0.8,
+    "seed": 0
+  },
+  "natural_templates_file": "configs/eval_templates_natural.json",
+  "natural_templates_sha256": "411824be47f0e99486ff642760d72356c5e3b5befea09c9a9c0266124c0356e5",
+  "synthetic_dev_dishes_per_bucket": 0,
+  "synthetic": {
+    "dev_seen": {
+      "count": 1600,
+      "sha256": "385b1c482f7483e3e097b14fb83ee23a8ce5edbaae4255093b70597d91a64423"
+    },
+    "dev_unseen": {
+      "count": 1600,
+      "sha256": "b207d1f3eadf23427d7b34af853cc4e5a13530f780fbe89424b65b3ca8903848"
+    },
+    "test_seen": {
+      "count": 1600,
+      "sha256": "4e9261b15f1f4d76a00376c92177114021069a5037bb23ce72a868f5c7b77e48"
+    },
+    "test_unseen": {
+      "count": 1600,
+      "sha256": "bada8f3b1a13fb270f142a746b9ed2be63e9d1f886cac6a08aa204c87ef2d756"
+    }
+  },
+  "natural": {
+    "dev_seen": {
+      "count": 1670,
+      "sha256": "52a0bf0089020f7bf09c3cfaa9da464b26b91a2bef81bfbd7ec71c2ee5e98e1e"
+    },
+    "dev_unseen": {
+      "count": 1533,
+      "sha256": "70e8dd34ab3fbe450e558e15a1c49de1be95626763e22892002a791eb2a25f17"
+    },
+    "test_seen": {
+      "count": 1565,
+      "sha256": "29098dac4e727d652e8565f94e5bbd2500d0642faffabdae70c5e723931148d1"
+    },
+    "test_unseen": {
+      "count": 1625,
+      "sha256": "36e59b3bd9a2020861e583646d4fc8ae13b97ddc7717b149853e99c4fc1d1bcc"
+    }
+  },
+  "manifest_sha256": "d7df3a92b88dd236b27b76533167736438aa4b34058db48e261ff65ea0d5175d"
+}

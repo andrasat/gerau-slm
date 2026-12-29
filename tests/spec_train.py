@@ -58,6 +58,23 @@ Required public interface (`src/slm/train.py`):
       checkpoint_sha256: str | None = None,
       eval_summary: dict[str, Any] | None = None,
   ) -> None: ...
+  def train_sft_epochs(
+      model: TransformerLM,
+      examples: Sequence[EncodedExample],
+      train_cfg: TrainConfig,
+      *,
+      pad_id: int,
+      epochs: int = 2,
+      log_path: Path | None = None,
+  ) -> TrainResult: ...
+  def evaluate_lm_loss(
+      model: TransformerLM,
+      examples: Sequence[EncodedExample],
+      *,
+      pad_id: int,
+      batch_size: int = 8,
+      max_batches: int | None = None,
+  ) -> float: ...
 
 Properties:
 P1 (L2, Hypothesis): LR schedule invariants (lr_at_step):
@@ -101,12 +118,21 @@ P8 (L2, Hypothesis): Aux-loss routing updates & gradient accumulation:
     - For models without batch-coupled aux loss (dense and hash-routed) over identical
       valid-token-count micro-batches (batch_size=2, grad_accum_steps=2 vs batch_size=4,
       grad_accum_steps=1), parameter updates agree within atol=1e-5.
+P9 (L2, Hypothesis): Multi-epoch SFT & held-out LM loss evaluation:
+    - train_sft_epochs runs exact epochs * ceil(len(examples) / (batch_size * grad_accum_steps))
+      optimizer steps deterministically (for both grad_accum_steps=1 and 2).
+    - evaluate_lm_loss preserves model.training state (True and False) and returns finite
+      token-weighted LM loss matching sum(loss_i * n_valid_i) / sum(n_valid_i) within rel=1e-6,
+      including under max_batches truncation.
+    - Invalid inputs (epochs <= 0 or bool, batch_size < 1, max_batches < 1, empty examples)
+      raise ValueError.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import math
 import tempfile
 from dataclasses import asdict
 from pathlib import Path
@@ -116,7 +142,7 @@ import torch
 from hypothesis import given, settings, strategies as st
 
 from slm.config import ModelConfig
-from slm.data import encode_qa_pair
+from slm.data import collate_batch, encode_qa_pair
 from slm.model import TransformerLM
 from slm.tokenizer import ByteTokenizer
 from slm.train import (
@@ -124,10 +150,12 @@ from slm.train import (
     TrainResult,
     build_optimizer,
     compute_lm_loss,
+    evaluate_lm_loss,
     load_model_from_checkpoint,
     lr_at_step,
     save_checkpoint,
     set_seed,
+    train_sft_epochs,
     train_steps,
     write_run_manifest,
 )
@@ -589,3 +617,153 @@ def test_p8_grad_accum_equivalence_and_validation(router_type: str, seed: int):
 
     for p1, p2 in zip(m_full.parameters(), m_acc.parameters()):
         assert torch.allclose(p1, p2, atol=1e-5)
+
+
+# ---------------------------------------------------------------------------
+# P9 (L2): Multi-epoch SFT & held-out LM loss evaluation
+# ---------------------------------------------------------------------------
+
+
+@TEST_SETTINGS
+@given(
+    n_examples=st.integers(min_value=1, max_value=9),
+    epochs=st.integers(min_value=1, max_value=3),
+    grad_accum_steps=st.sampled_from([1, 2]),
+)
+def test_p9_train_sft_epochs_and_evaluate_lm_loss(
+    n_examples: int, epochs: int, grad_accum_steps: int
+):
+    tok = ByteTokenizer()
+    mcfg = ModelConfig(
+        n_layers=1,
+        ffn_hidden=32,
+        vocab_size=tok.vocab_size,
+        context_length=32,
+        d_model=16,
+        n_heads=2,
+        head_dim=8,
+    )
+    examples = [
+        encode_qa_pair(f"Q: item {i}?", f"ans {i}", tok, max_length=32)
+        for i in range(n_examples)
+    ]
+    batch_size = 2
+    tcfg = TrainConfig(
+        lr=1e-3,
+        max_steps=1,
+        warmup_steps=0,
+        batch_size=batch_size,
+        grad_accum_steps=grad_accum_steps,
+        seed=0,
+    )
+    set_seed(0)
+    model = TransformerLM(mcfg)
+    res = train_sft_epochs(model, examples, tcfg, pad_id=tok.pad_id, epochs=epochs)
+    expected_steps = epochs * math.ceil(n_examples / (batch_size * grad_accum_steps))
+    assert res.steps == expected_steps
+    assert len(res.losses) == expected_steps
+    assert all(math.isfinite(v) and v > 0.0 for v in res.losses)
+
+    # Determinism: identical seed/config/examples reproduce losses and parameters.
+    set_seed(0)
+    model2 = TransformerLM(mcfg)
+    res2 = train_sft_epochs(model2, examples, tcfg, pad_id=tok.pad_id, epochs=epochs)
+    assert res2.losses == res.losses
+    for p1, p2 in zip(model.parameters(), model2.parameters()):
+        assert torch.equal(p1, p2)
+
+    model.train()
+    train_loss = evaluate_lm_loss(model, examples, pad_id=tok.pad_id, batch_size=batch_size)
+    assert model.training is True
+    assert math.isfinite(train_loss) and train_loss > 0.0
+
+    model.eval()
+    eval_loss = evaluate_lm_loss(model, examples, pad_id=tok.pad_id, batch_size=batch_size)
+    assert model.training is False
+    assert math.isfinite(eval_loss) and eval_loss > 0.0
+
+
+def test_p9_evaluate_lm_loss_token_weighting_and_max_batches():
+    tok = ByteTokenizer()
+    mcfg = ModelConfig(
+        n_layers=1,
+        ffn_hidden=32,
+        vocab_size=tok.vocab_size,
+        context_length=64,
+        d_model=16,
+        n_heads=2,
+        head_dim=8,
+    )
+    examples = [
+        encode_qa_pair("Q: short?", "a", tok, max_length=64),
+        encode_qa_pair("Q: a much longer question?", "bbbbb", tok, max_length=64),
+        encode_qa_pair("Q: mid?", "ccc", tok, max_length=64),
+        encode_qa_pair("Q: x?", "ddddddd", tok, max_length=64),
+        encode_qa_pair("Q: another prompt here?", "ee", tok, max_length=64),
+    ]
+    assert len({len(ex.input_ids) for ex in examples}) > 1
+    assert len({sum(t != -100 for t in ex.target_ids) for ex in examples}) > 1
+
+    set_seed(0)
+    model = TransformerLM(mcfg)
+    model.eval()
+    batch_size = 2
+
+    def reference_loss(max_batches: int | None = None) -> float:
+        total = 0.0
+        total_valid = 0
+        n_batches = math.ceil(len(examples) / batch_size)
+        if max_batches is not None:
+            n_batches = min(n_batches, max_batches)
+        with torch.no_grad():
+            for idx in range(n_batches):
+                batch = examples[idx * batch_size : (idx + 1) * batch_size]
+                x, y = collate_batch(batch, pad_id=tok.pad_id)
+                loss = compute_lm_loss(model(x), y)
+                n_valid = int((y != -100).sum().item())
+                total += float(loss.item()) * n_valid
+                total_valid += n_valid
+        return total / total_valid
+
+    ref_full = reference_loss()
+    actual_full = evaluate_lm_loss(model, examples, pad_id=tok.pad_id, batch_size=batch_size)
+    assert actual_full == pytest.approx(ref_full, rel=1e-6)
+    assert model.training is False
+
+    ref_one = reference_loss(max_batches=1)
+    actual_one = evaluate_lm_loss(
+        model, examples, pad_id=tok.pad_id, batch_size=batch_size, max_batches=1
+    )
+    assert actual_one == pytest.approx(ref_one, rel=1e-6)
+    assert actual_one != pytest.approx(actual_full, rel=1e-6)
+
+
+def test_p9_invalid_inputs_raise_value_error():
+    tok = ByteTokenizer()
+    mcfg = ModelConfig(
+        n_layers=1,
+        ffn_hidden=32,
+        vocab_size=tok.vocab_size,
+        context_length=32,
+        d_model=16,
+        n_heads=2,
+        head_dim=8,
+    )
+    examples = [encode_qa_pair("Q: item 0?", "ans 0", tok, max_length=32)]
+    tcfg = TrainConfig(lr=1e-3, max_steps=1, warmup_steps=0, batch_size=2, seed=0)
+    set_seed(0)
+    model = TransformerLM(mcfg)
+
+    with pytest.raises(ValueError):
+        train_sft_epochs(model, examples, tcfg, pad_id=tok.pad_id, epochs=0)
+    with pytest.raises(ValueError):
+        train_sft_epochs(model, examples, tcfg, pad_id=tok.pad_id, epochs=True)
+    with pytest.raises(ValueError):
+        train_sft_epochs(model, [], tcfg, pad_id=tok.pad_id, epochs=2)
+
+    with pytest.raises(ValueError):
+        evaluate_lm_loss(model, examples, pad_id=tok.pad_id, batch_size=0)
+    with pytest.raises(ValueError):
+        evaluate_lm_loss(model, examples, pad_id=tok.pad_id, max_batches=0)
+    with pytest.raises(ValueError):
+        evaluate_lm_loss(model, [], pad_id=tok.pad_id)

@@ -41,6 +41,56 @@ Required public interface (`src/slm/corpus.py`):
       eval_texts: Sequence[str] = (),
   ) -> dict[str, Any]: ...
 
+  # --- Step 5 (Natural pretraining packing, consensus fact extraction, SFT/eval) ---
+  @dataclass(frozen=True) class NaturalFact:
+    fact_id: str
+    family_id: str
+    dish: str
+    source: str
+    lang: str
+    fact_type: str       # "ingredient_quantity", "cook_time", "origin_region"
+    subject: str         # ingredient name or ""
+    answer: str
+    normalized_answer: str
+    split: str
+
+  @dataclass(frozen=True) class NaturalEvalProbe:
+    dish_id: str
+    family_id: str
+    dish: str
+    split: str
+    eval_lang: str
+    fact_type: str
+    subject: str
+    prompt: str
+    answer: str
+    normalized_answer: str
+    lang_condition: str
+    exposure_bucket: int = 0
+
+  def extract_natural_facts(
+      splits: dict[str, Sequence[NaturalDoc]],
+      family_map: dict[str, str],
+      *,
+      min_consensus: float = 0.80,
+      max_train_facts: int = 1000,
+      seed: int = 0,
+  ) -> tuple[dict[str, list[NaturalFact]], dict[str, Any]]: ...
+  def build_natural_sft_and_eval(
+      facts_by_split: dict[str, Sequence[NaturalFact]],
+      eval_templates: dict[str, Any],
+      *,
+      seed: int = 0,
+  ) -> tuple[tuple[tuple[str, str, str, str], ...], dict[str, tuple[NaturalEvalProbe, ...]]]: ...
+  def build_natural_pretrain_dataset(
+      splits: dict[str, Sequence[NaturalDoc]],
+      tokenizer: Any,
+      *,
+      context_length: int = 256,
+      token_budget: int = 10_000_000,
+      seed: int = 0,
+  ) -> tuple[tuple[Any, ...], dict[str, Any]]: ...
+
 Properties:
 P1 (L2, Hypothesis + L1 Indonesian/English unit anchors): Language-tagged number/unit normalization:
     - normalize_quantity_text is idempotent on both "en" and "id" for unambiguous inputs
@@ -72,6 +122,15 @@ P4 (L2, Hypothesis + L1 checks): Tokenizer-corpus exclusion & decontamination:
       any doc exclusive to {dev_unseen, test_unseen} NEVER appears in the tokenizer corpus.
     - check_split_decontamination catches cross-split family/hash overlap, cross-lingual recipe
       family overlap, and eval-text leakage (including normalized quantity equivalents).
+P5 (L2, Hypothesis + L1 consensus oracle): Natural fact extraction & SFT/eval split integrity:
+    - Conflicting values within a family (< min_consensus or tie) are discarded; unanimous or
+      >= min_consensus facts are retained; train_sft facts <= max_train_facts.
+    - build_natural_sft_and_eval emits SFT pairs ONLY from train_sft (zero dev/test_seen or unseen),
+      using disjoint "sft" / "dev" / "test" templates per split.
+P6 (L3 + L2): Natural pretraining sequence packing:
+    - build_natural_pretrain_dataset uses ONLY {train_sft, dev_seen, test_seen} raw texts (zero
+      unseen), produces exact token_budget // context_length sequences of context_length tokens
+      with zero -100 masks, and reports realized EN/ID and recipe/general token counts summing to token_budget.
 """
 
 from __future__ import annotations
@@ -84,13 +143,19 @@ from hypothesis import given, settings, strategies as st
 from slm.corpus import (
     NATURAL_SPLITS,
     NaturalDoc,
+    NaturalEvalProbe,
+    NaturalFact,
     build_family_splits,
+    build_natural_pretrain_dataset,
+    build_natural_sft_and_eval,
     check_split_decontamination,
     deduplicate_and_group_families,
+    extract_natural_facts,
     normalize_family_key,
     normalize_quantity_text,
     tokenizer_training_corpus,
 )
+from slm.tokenizer import ByteTokenizer
 
 TEST_SETTINGS = settings(derandomize=True, max_examples=30, deadline=None)
 
@@ -135,6 +200,8 @@ def _doc(
         ("id", "1 ½ sdm kecap", "1.5 sdm kecap"),
         ("id", "1½ sdm kecap", "1.5 sdm kecap"),
         ("en", "1.5 tsp salt", "1.5 tsp salt"),
+        ("en", "1.500 tsp salt", "1.5 tsp salt"),
+        ("en", "1.0 cup milk", "1 cup milk"),
         ("en", "Step 1\n1/2 tsp salt", "Step 1\n0.5 tsp salt"),
         ("en", "1.5 1/2 cup", "1.5 0.5 cup"),
         ("en", "2026 12/28/2026", "2026 12/28/2026"),
@@ -310,3 +377,507 @@ def test_p2_p3_p4_family_splits_and_tokenizer_exclusion(seed: int, n_pairs: int)
         bad_report = check_split_decontamination(leaked_splits, family_map)
         assert bad_report["clean"] is False
         assert bad_report["family_overlap_count"] > 0
+
+
+# ---------------------------------------------------------------------------
+# P5 & P6 (Step 5): Natural fact consensus, SFT/eval split, and pretrain packing
+# ---------------------------------------------------------------------------
+
+
+def test_p5_p6_natural_fact_consensus_and_pretrain_packing():
+    # Two docs in the same family with conflicting cook_time (discarded) vs agreeing ingredient (kept).
+    d1 = _doc(
+        "lorthgyu_indonesian_recipes:1",
+        "Klepon",
+        "Klepon Kategori: kue camilan; Asal: Jawa; Waktu: 45 menit; Tingkat kesulitan: mudah. "
+        "Bahan: - 250 gram tepung ketan - 100 gram kelapa parut Langkah: 1. Rebus.",
+        lang="id",
+        kind="recipe",
+        source="lorthgyu_indonesian_recipes",
+    )
+    d2 = _doc(
+        "wikimedia_idwikibooks:99",
+        "Resep:Klepon",
+        "Resep:Klepon Kategori: kue; Asal: Jawa; Waktu: 30 menit; "
+        "Bahan-bahan: - 250 gram tepung ketan - 200 gram gula merah Cara memasak: Aduk.",
+        lang="id",
+        kind="recipe",
+        source="wikimedia_idwikibooks",
+    )
+    d_seen = _doc(
+        "gossminn_wikibooks_cookbook:1",
+        "Simple Toast",
+        "Simple Toast 2 slices bread 1 tbsp butter Time: 5 minutes Instructions: Toast bread.",
+        lang="en",
+        kind="recipe",
+        source="gossminn_wikibooks_cookbook",
+    )
+    d_unseen = _doc(
+        "lorthgyu_indonesian_recipes:2",
+        "Secret Unseen Rendang",
+        "Secret Unseen Rendang Kategori: utama; Asal: Sumatera; Waktu: 180 menit; "
+        "Bahan: - 500 gram daging sapi Langkah: 1. Masak lama.",
+        lang="id",
+        kind="recipe",
+        source="lorthgyu_indonesian_recipes",
+    )
+    splits = {
+        "train_sft": [d1, d2],
+        "dev_seen": [d_seen],
+        "test_seen": [],
+        "dev_unseen": [d_unseen],
+        "test_unseen": [],
+    }
+    family_map = {
+        d1.doc_id: "fam_klepon",
+        d2.doc_id: "fam_klepon",
+        d_seen.doc_id: "fam_toast",
+        d_unseen.doc_id: "fam_rendang",
+    }
+
+    facts_by_split, f_stats = extract_natural_facts(
+        splits, family_map, min_consensus=0.80, max_train_facts=100, seed=0
+    )
+    assert f_stats["ambiguous_discarded"] >= 1
+    assert 0.0 < f_stats["oracle_agreement_ceiling"] <= 1.0
+    train_facts = facts_by_split["train_sft"]
+    assert all(isinstance(f, NaturalFact) for f in train_facts)
+    # Conflicting cook_time (45 vs 30 -> 50% agreement) MUST be discarded; agreeing 250 gram tepung ketan kept.
+    assert not any(f.fact_type == "cook_time" and f.family_id == "fam_klepon" for f in train_facts)
+    assert any(
+        f.fact_type == "ingredient_quantity" and f.normalized_answer == "250 gram"
+        for f in train_facts
+    )
+
+    templates = {
+        "sft": {
+            "en": {"ingredient_quantity": ["SFT EN {ingredient} {dish}? "], "cook_time": ["SFT T {dish}? "], "origin_region": ["SFT R {dish}? "]},
+            "id": {"ingredient_quantity": ["SFT ID {ingredient} {dish}? "], "cook_time": ["SFT W {dish}? "], "origin_region": ["SFT A {dish}? "]},
+        },
+        "dev": {
+            "en": {"ingredient_quantity": ["DEV EN {ingredient} {dish}: "], "cook_time": ["DEV T {dish}: "], "origin_region": ["DEV R {dish}: "]},
+            "id": {"ingredient_quantity": ["DEV ID {ingredient} {dish}: "], "cook_time": ["DEV W {dish}: "], "origin_region": ["DEV A {dish}: "]},
+        },
+        "test": {
+            "en": {"ingredient_quantity": ["TEST EN {ingredient} {dish}: "], "cook_time": ["TEST T {dish}: "], "origin_region": ["TEST R {dish}: "]},
+            "id": {"ingredient_quantity": ["TEST ID {ingredient} {dish}: "], "cook_time": ["TEST W {dish}: "], "origin_region": ["TEST A {dish}: "]},
+        },
+    }
+    sft_pairs, eval_probes = build_natural_sft_and_eval(facts_by_split, templates, seed=0)
+    assert len(sft_pairs) == len(train_facts)
+    assert all(p.startswith("SFT ") for _, _, p, _ in sft_pairs)
+    assert all(isinstance(pr, NaturalEvalProbe) for pr in eval_probes["dev_seen"])
+    assert all(pr.prompt.startswith("DEV ") for pr in eval_probes["dev_seen"])
+    assert all(pr.prompt.startswith("DEV ") for pr in eval_probes["dev_unseen"])
+
+    # Natural pretraining packing: must NEVER include Secret Unseen Rendang.
+    tok = ByteTokenizer()
+    packed, p_stats = build_natural_pretrain_dataset(
+        splits, tok, context_length=64, token_budget=512, seed=0
+    )
+    assert len(packed) == 8
+    assert p_stats["total_tokens"] == 512
+    assert p_stats["en_tokens"] + p_stats["id_tokens"] == 512
+    decoded_all = "\n".join(tok.decode(ex.input_ids) for ex in packed)
+    assert "Secret Unseen Rendang" not in decoded_all
+
+
+_NATURAL_EVAL_TEMPLATES = {
+    "sft": {
+        "en": {
+            "ingredient_quantity": ["SFT EN {ingredient} {dish}? "],
+            "cook_time": ["SFT T {dish}? "],
+            "origin_region": ["SFT R {dish}? "],
+        },
+        "id": {
+            "ingredient_quantity": ["SFT ID {ingredient} {dish}? "],
+            "cook_time": ["SFT W {dish}? "],
+            "origin_region": ["SFT A {dish}? "],
+        },
+    },
+    "dev": {
+        "en": {
+            "ingredient_quantity": ["DEV EN {ingredient} {dish}: "],
+            "cook_time": ["DEV T {dish}: "],
+            "origin_region": ["DEV R {dish}: "],
+        },
+        "id": {
+            "ingredient_quantity": ["DEV ID {ingredient} {dish}: "],
+            "cook_time": ["DEV W {dish}: "],
+            "origin_region": ["DEV A {dish}: "],
+        },
+    },
+    "test": {
+        "en": {
+            "ingredient_quantity": ["TEST EN {ingredient} {dish}: "],
+            "cook_time": ["TEST T {dish}: "],
+            "origin_region": ["TEST R {dish}: "],
+        },
+        "id": {
+            "ingredient_quantity": ["TEST ID {ingredient} {dish}: "],
+            "cook_time": ["TEST W {dish}: "],
+            "origin_region": ["TEST A {dish}: "],
+        },
+    },
+}
+
+
+@TEST_SETTINGS
+@given(
+    n_agree=st.integers(min_value=1, max_value=4),
+    n_conflict=st.integers(min_value=0, max_value=3),
+    max_train=st.integers(min_value=1, max_value=3),
+    seed=st.integers(min_value=0, max_value=20),
+)
+def test_p5_fact_consensus_and_sft_eval_split_integrity(
+    n_agree: int, n_conflict: int, max_train: int, seed: int
+):
+    docs: list[NaturalDoc] = []
+    family_map: dict[str, str] = {}
+
+    mixed_docs = [
+        _doc(
+            f"mixed_agree_{i}",
+            f"Mixed Dish {i}",
+            f"Resep campuran sepakat {i} Waktu: 45 menit.",
+            lang="id",
+            kind="recipe",
+            source="agree_source",
+        )
+        for i in range(n_agree)
+    ] + [
+        _doc(
+            f"mixed_conflict_{i}",
+            f"Mixed Conflict Dish {i}",
+            f"Resep campuran konflik {i} Waktu: 30 menit.",
+            lang="id",
+            kind="recipe",
+            source="conflict_source",
+        )
+        for i in range(n_conflict)
+    ]
+    for doc in mixed_docs:
+        docs.append(doc)
+        family_map[doc.doc_id] = "fam_mixed"
+
+    # Additional unanimous families exercise the train_sft cap.
+    for i in range(n_agree):
+        doc = _doc(
+            f"extra_{i}",
+            f"Extra Dish {i}",
+            f"Resep tambahan {i} Waktu: {30 + i} menit.",
+            lang="id",
+            kind="recipe",
+            source="extra_source",
+        )
+        docs.append(doc)
+        family_map[doc.doc_id] = f"fam_extra_{i}"
+
+    eval_docs = {
+        "dev_seen": _doc("dev_seen_1", "Dev Seen Dish", "Resep dev terlihat Waktu: 20 menit.", lang="id"),
+        "test_seen": _doc("test_seen_1", "Test Seen Dish", "Resep uji terlihat Waktu: 25 menit.", lang="id"),
+        "dev_unseen": _doc("dev_unseen_1", "Dev Unseen Dish", "Resep dev tersembunyi Waktu: 35 menit.", lang="id"),
+        "test_unseen": _doc("test_unseen_1", "Test Unseen Dish", "Resep uji tersembunyi Waktu: 40 menit.", lang="id"),
+    }
+    for split, doc in eval_docs.items():
+        family_map[doc.doc_id] = f"fam_{split}"
+
+    splits = {
+        "train_sft": docs,
+        "dev_seen": [eval_docs["dev_seen"]],
+        "test_seen": [eval_docs["test_seen"]],
+        "dev_unseen": [eval_docs["dev_unseen"]],
+        "test_unseen": [eval_docs["test_unseen"]],
+    }
+
+    if n_conflict == 0 or n_agree > n_conflict:
+        top_count, second_count, top_is_agree = n_agree, n_conflict, True
+    elif n_conflict > n_agree:
+        top_count, second_count, top_is_agree = n_conflict, n_agree, False
+    else:
+        top_count, second_count, top_is_agree = n_agree, n_conflict, False
+    total_mixed = n_agree + n_conflict
+    mixed_retained = (
+        top_count / total_mixed >= 0.80 and top_count > second_count
+    )
+    expected_top_answer = "45 menit" if top_is_agree else "30 menit"
+
+    uncapped_facts, uncapped_stats = extract_natural_facts(
+        splits, family_map, min_consensus=0.80, max_train_facts=100, seed=seed
+    )
+    mixed_facts = [
+        f
+        for f in uncapped_facts["train_sft"]
+        if f.family_id == "fam_mixed" and f.fact_type == "cook_time"
+    ]
+    if mixed_retained:
+        assert len(mixed_facts) == 1
+        assert mixed_facts[0].normalized_answer == expected_top_answer
+        assert uncapped_stats["ambiguous_discarded"] == 0
+    else:
+        assert mixed_facts == []
+        assert uncapped_stats["ambiguous_discarded"] == 1
+
+    facts_by_split, f_stats = extract_natural_facts(
+        splits, family_map, min_consensus=0.80, max_train_facts=max_train, seed=seed
+    )
+    train_facts = facts_by_split["train_sft"]
+    expected_pre_cap = n_agree + (1 if mixed_retained else 0)
+    assert len(train_facts) <= max_train
+    assert len(train_facts) == min(expected_pre_cap, max_train)
+    assert f_stats["ambiguous_discarded"] == (0 if mixed_retained else 1)
+    assert f_stats["consensus_kept"] == expected_pre_cap + 4
+
+    sft_pairs, eval_probes = build_natural_sft_and_eval(
+        facts_by_split, _NATURAL_EVAL_TEMPLATES, seed=seed
+    )
+    assert len(sft_pairs) == len(train_facts)
+    assert all(prompt.startswith("SFT ") for _, _, prompt, _ in sft_pairs)
+    assert all(
+        not prompt.startswith(("DEV ", "TEST ")) for _, _, prompt, _ in sft_pairs
+    )
+    train_keys = {
+        (f.family_id, f.lang, f.answer) for f in train_facts
+    }
+    assert all(
+        (family_id, lang, answer) in train_keys
+        for family_id, lang, _, answer in sft_pairs
+    )
+    assert sorted(
+        (family_id, lang, answer) for family_id, lang, _, answer in sft_pairs
+    ) == sorted(train_keys)
+
+    eval_families = {
+        f.family_id
+        for split in ("dev_seen", "test_seen", "dev_unseen", "test_unseen")
+        for f in facts_by_split[split]
+    }
+    assert {f.family_id for f in train_facts}.isdisjoint(eval_families)
+
+    for split, expected_prefix in (
+        ("dev_seen", "DEV "),
+        ("dev_unseen", "DEV "),
+        ("test_seen", "TEST "),
+        ("test_unseen", "TEST "),
+    ):
+        split_facts = facts_by_split[split]
+        probes = eval_probes[split]
+        assert len(probes) == len(split_facts) == 1
+        assert all(isinstance(pr, NaturalEvalProbe) for pr in probes)
+        assert all(pr.prompt.startswith(expected_prefix) for pr in probes)
+        assert all(pr.split == split for pr in probes)
+        assert {pr.family_id for pr in probes} == {f.family_id for f in split_facts}
+
+
+def test_p5_fact_extraction_and_template_validation():
+    valid_doc = _doc(
+        "valid_1",
+        "Valid Dish",
+        "Resep valid Waktu: 10 menit.",
+        lang="id",
+        kind="recipe",
+    )
+    splits = {"train_sft": [valid_doc]}
+    family_map = {valid_doc.doc_id: "fam_valid"}
+
+    for bad_consensus in (0.49, 1.01):
+        with pytest.raises(ValueError):
+            extract_natural_facts(
+                splits,
+                family_map,
+                min_consensus=bad_consensus,
+                max_train_facts=10,
+            )
+    with pytest.raises(ValueError):
+        extract_natural_facts(splits, family_map, max_train_facts=0)
+    with pytest.raises(ValueError):
+        extract_natural_facts(splits, {}, min_consensus=0.80, max_train_facts=10)
+
+    fact = NaturalFact(
+        fact_id="train_sft:fam_valid:id:cook_time:none",
+        family_id="fam_valid",
+        dish="Valid Dish",
+        source="test",
+        lang="id",
+        fact_type="cook_time",
+        subject="",
+        answer="10 menit",
+        normalized_answer="10 menit",
+        split="train_sft",
+    )
+    valid_facts = {"train_sft": [fact]}
+    with pytest.raises(ValueError):
+        build_natural_sft_and_eval(valid_facts, [], seed=0)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        build_natural_sft_and_eval(valid_facts, {}, seed=0)
+    missing_test = {
+        name: template
+        for name, template in _NATURAL_EVAL_TEMPLATES.items()
+        if name != "test"
+    }
+    with pytest.raises(ValueError):
+        build_natural_sft_and_eval(valid_facts, missing_test, seed=0)
+    missing_lang = {
+        "sft": {"en": _NATURAL_EVAL_TEMPLATES["sft"]["en"]},
+        "dev": _NATURAL_EVAL_TEMPLATES["dev"],
+        "test": _NATURAL_EVAL_TEMPLATES["test"],
+    }
+    with pytest.raises(ValueError):
+        build_natural_sft_and_eval(valid_facts, missing_lang, seed=0)
+    missing_fact_type = {
+        "sft": {
+            "id": {
+                "ingredient_quantity": _NATURAL_EVAL_TEMPLATES["sft"]["id"][
+                    "ingredient_quantity"
+                ]
+            }
+        },
+        "dev": _NATURAL_EVAL_TEMPLATES["dev"],
+        "test": _NATURAL_EVAL_TEMPLATES["test"],
+    }
+    with pytest.raises(ValueError):
+        build_natural_sft_and_eval(valid_facts, missing_fact_type, seed=0)
+
+
+@TEST_SETTINGS
+@given(
+    n_seq=st.integers(min_value=2, max_value=6),
+    lang_mode=st.sampled_from(["both", "en", "id"]),
+    seed=st.integers(min_value=0, max_value=20),
+)
+def test_p6_pretrain_packing_invariants(n_seq: int, lang_mode: str, seed: int):
+    context_length = 32
+    token_budget = n_seq * context_length
+    langs = ("en", "id") if lang_mode == "both" else (lang_mode,)
+    splits: dict[str, list[NaturalDoc]] = {
+        "train_sft": [],
+        "dev_seen": [],
+        "test_seen": [],
+        "dev_unseen": [
+            _doc(
+                "dev_unseen_secret",
+                "Dev Unseen Secret",
+                "SECRET_DEV_UNSEEN_DOC hidden recipe instructions.",
+                lang="en",
+                kind="recipe",
+            )
+        ],
+        "test_unseen": [
+            _doc(
+                "test_unseen_secret",
+                "Test Unseen Secret",
+                "SECRET_TEST_UNSEEN_DOC hidden recipe instructions.",
+                lang="id",
+                kind="recipe",
+            )
+        ],
+    }
+    for lang in langs:
+        splits["train_sft"].append(
+            _doc(
+                f"train_recipe_{lang}",
+                f"Train Recipe {lang}",
+                f"Train recipe {lang} with salt and water. " * 2,
+                lang=lang,
+                kind="recipe",
+            )
+        )
+        splits["dev_seen"].append(
+            _doc(
+                f"dev_general_{lang}",
+                f"Dev Guide {lang}",
+                f"General cooking guide {lang} about heat and knives. " * 2,
+                lang=lang,
+                kind="general",
+            )
+        )
+        splits["test_seen"].append(
+            _doc(
+                f"test_recipe_{lang}",
+                f"Test Recipe {lang}",
+                f"Test seen recipe {lang} with vegetables and broth. " * 2,
+                lang=lang,
+                kind="recipe",
+            )
+        )
+
+    tok = ByteTokenizer()
+    packed, stats = build_natural_pretrain_dataset(
+        splits,
+        tok,
+        context_length=context_length,
+        token_budget=token_budget,
+        seed=seed,
+    )
+    assert len(packed) == n_seq
+    assert stats["total_tokens"] == token_budget
+    assert stats["n_sequences"] == n_seq
+    assert stats["en_tokens"] + stats["id_tokens"] == token_budget
+    assert stats["recipe_tokens"] + stats["general_tokens"] == token_budget
+    assert set(stats["included_splits"]) == {"train_sft", "dev_seen", "test_seen"}
+    assert set(stats["excluded_splits"]) == {"dev_unseen", "test_unseen"}
+    if lang_mode == "en":
+        assert stats["en_tokens"] == token_budget
+        assert stats["id_tokens"] == 0
+    elif lang_mode == "id":
+        assert stats["id_tokens"] == token_budget
+        assert stats["en_tokens"] == 0
+
+    for ex in packed:
+        assert len(ex.input_ids) == context_length
+        assert len(ex.target_ids) == context_length
+        assert all(target != -100 for target in ex.target_ids)
+    decoded = "\n".join(tok.decode(ex.input_ids) for ex in packed)
+    assert "SECRET_DEV_UNSEEN_DOC" not in decoded
+    assert "SECRET_TEST_UNSEEN_DOC" not in decoded
+
+
+def test_p6_pretrain_validation_errors():
+    tok = ByteTokenizer()
+    valid_seen = _doc(
+        "seen_1",
+        "Seen Dish",
+        "Seen recipe with water and salt.",
+        lang="en",
+        kind="recipe",
+    )
+    seen_splits = {"train_sft": [valid_seen]}
+    unseen_only = {
+        "train_sft": [],
+        "dev_seen": [],
+        "test_seen": [],
+        "dev_unseen": [
+            _doc(
+                "unseen_dev",
+                "Unseen Dev",
+                "Hidden dev recipe.",
+                lang="en",
+                kind="recipe",
+            )
+        ],
+        "test_unseen": [
+            _doc(
+                "unseen_test",
+                "Unseen Test",
+                "Hidden test recipe.",
+                lang="id",
+                kind="recipe",
+            )
+        ],
+    }
+    with pytest.raises(ValueError, match="no eligible seen"):
+        build_natural_pretrain_dataset(
+            unseen_only,
+            tok,
+            context_length=16,
+            token_budget=32,
+            seed=0,
+        )
+    with pytest.raises(ValueError, match="divisible"):
+        build_natural_pretrain_dataset(
+            seen_splits,
+            tok,
+            context_length=16,
+            token_budget=33,
+            seed=0,
+        )

@@ -204,19 +204,49 @@ def encode_lm_text(
     return EncodedExample(input_ids=input_ids, target_ids=target_ids)
 
 
+def _should_align_trailing_space(
+    tokenizer: Any, align_trailing_space: bool | None
+) -> bool:
+    if align_trailing_space is not None:
+        if not isinstance(align_trailing_space, bool):
+            raise ValueError(
+                "align_trailing_space must be a bool or None, got "
+                f"{type(align_trailing_space).__name__}"
+            )
+        return align_trailing_space
+    vs = getattr(tokenizer, "vocab_size", 259)
+    if isinstance(vs, bool) or not isinstance(vs, int):
+        vs = 259
+    return vs > 259
+
+
 def encode_qa_pair(
     prompt: str,
     answer: str,
-    tokenizer: ByteTokenizer,
+    tokenizer: Any,
     max_length: int,
+    *,
+    align_trailing_space: bool | None = None,
 ) -> EncodedExample:
     """Encode a QA pair, masking all prompt targets with -100."""
     _require_nonempty_str("prompt", prompt)
     _require_nonempty_str("answer", answer)
     _require_int("max_length", max_length, minimum=1)
+    align = _should_align_trailing_space(tokenizer, align_trailing_space)
 
-    p_ids = tokenizer.encode(prompt)
-    a_ids = tokenizer.encode(answer, add_eos=True)
+    prompt_eff = prompt
+    answer_eff = answer
+    if (
+        align
+        and prompt.endswith(" ")
+        and len(prompt) > 1
+        and not answer.startswith(" ")
+    ):
+        prompt_eff = prompt[:-1]
+        answer_eff = " " + answer
+
+    p_ids = tokenizer.encode(prompt_eff)
+    a_ids = tokenizer.encode(answer_eff, add_eos=True)
     full = p_ids + a_ids
     input_ids = tuple(full[:-1])
     target_ids = tuple([_IGNORE_INDEX] * (len(p_ids) - 1) + a_ids)
@@ -1133,6 +1163,15 @@ def build_pretrain_dataset(
                 ids = ids[:remaining]
             streams.append(("filler", lang, ids))
             total_tokens += len(ids)
+
+    # Interleave fact-bearing and filler documents across the whole packed stream.
+    # Every stream except possibly the final truncated one already ends with EOS,
+    # so shuffling the head keeps packing length and token accounting exact.
+    if len(streams) > 1:
+        head = streams[:-1]
+        tail = streams[-1]
+        rng.shuffle(head)
+        streams = [*head, tail]
 
     fact_by_lang = {"en": 0, "id": 0}
     filler_by_lang_tokens = {"en": 0, "id": 0}
