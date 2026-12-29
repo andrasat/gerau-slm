@@ -4,10 +4,10 @@ Use this to resume on another machine or in a new session.
 
 ## Repository
 
-- GitHub: `https://github.com/andrasat/research-slm` (private)
+- GitHub: `https://github.com/andrasat/gerau-slm` (private; renamed from `research-slm` on 2026-12-29; internal Python package `src/slm/` and C prefixes `slm_*` kept intact)
 - Branch: `main`
 - Latest state at handoff: Steps 0–6 complete — `slm.{config,tokenizer,model,data,train,routing,quant,bench,eval,corpus,export,rag}`, freestanding `native/` C11 dense inference core (`slm_kernels`, `slm_model`, `slm_bpe`) + `slm_cli` + ASan/UBSan tests, `scripts/{param_count,overfit_test,bench_cpu,step3_pilot,step4_prepare_corpus,step5_dense_eval,export_dense_c,step6_bm25_rag}.py`, license registry (`configs/data_registry.json`, `docs/datasets.md`), frozen natural splits & eval templates (`configs/{split_manifest,eval_templates_natural,frozen_eval_manifest}.json`), local 12k byte-BPE tokenizer (`data/processed/tokenizer.json`), spec-first suites (`309 passed`); Step 5 dense baselines, Step 5b C-core parity, and Step 6 BM25 RAG baselines complete; **Ryzen 5 3600 target-PC gate remains open and gates Step 7 run caps**
-- Clone: `gh repo clone andrasat/research-slm` (needs GitHub auth on the new machine; run `.venv/bin/python scripts/step4_prepare_corpus.py` to reproduce local `data/` splits/tokenizer)
+- Clone: `gh repo clone andrasat/gerau-slm` (needs GitHub auth on the new machine; run `.venv/bin/python scripts/step4_prepare_corpus.py` to reproduce local `data/` splits/tokenizer)
 - Contents: `LICENSE` (MIT applies to project code/docs only), `.gitattributes`, `AGENTS.md`, `opencode.jsonc`, `.opencode/`, `configs/`, `docs/`, `pyproject.toml`, `.python-version`, `.gitignore`, `src/slm/`, `tests/`, `scripts/`, `native/`. Dev env: project-local Python 3.12 venv via uv (`.venv/`, gitignored); deps pinned in `pyproject.toml` (incl. `pyarrow==27.0.0`).
 
 ## Canonical documents
