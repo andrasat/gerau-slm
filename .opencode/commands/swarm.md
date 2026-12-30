@@ -1,7 +1,7 @@
 ---
 description: Run a task through the strong-model orchestrator and cheaper worker swarm
 agent: orchestrator
-model: google/gemini-4-hydrogen#high
+model: google/gemini-helium#high
 ---
 
 Use the swarm workflow to complete this request:

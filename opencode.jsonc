@@ -1,9 +1,9 @@
 {
   "$schema": "https://opencode.ai/config.json",
-  // Default orchestrator: Gemini 4 Hydrogen#high on the user's Google key (trial, decided 2026-12-27).
-  // Escalation ladder: Hydrogen#high (default) -> Hydrogen#xhigh (hard turns) -> google/gemini-4-neon#high (hardest sessions).
+  // Default orchestrator: Gemini Helium#high on the user's Google key (switched from Hydrogen 2026-12-30).
+  // Escalation ladder: Helium#high (default) -> Helium#xhigh (hard turns) -> google/gemini-4-neon#high (hardest sessions).
   // Fallback on the flat Go quota: opencode-go/glm-5.3#high (~2,640 req/5h).
-  "model": "google/gemini-4-hydrogen#high",
+  "model": "google/gemini-helium#high",
   "default_agent": "orchestrator",
   "websearch": {
     "provider": "claude-agent",

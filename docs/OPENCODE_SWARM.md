@@ -6,7 +6,7 @@ Project config lives in `opencode.jsonc`; agent prompts live in `.opencode/agent
 
 | Agent | Mode | Model | Role |
 | --- | --- | --- | --- |
-| `orchestrator` | primary (default) | `google/gemini-4-hydrogen#high` (trial) | Flagship-class reasoning planner, delegator, integrator, final reviewer |
+| `orchestrator` | primary (default) | `google/gemini-helium#high` | Flagship-class reasoning planner, delegator, integrator, final reviewer |
 | `implementer` | subagent | `opencode-go/deepseek-v4.1-flash#high` | Cheap scoped coding/implementation worker (flat Go quota) |
 | `verifier` | subagent | `opencode-go/deepseek-v4.1-flash#low` | Cheap read-only test/check runner and falsifier (flat Go quota) |
 | `reviewer` | subagent | `google/gemini-4-neon#high` | Frontier read-only review worker (user's Google key) |
@@ -22,8 +22,8 @@ Only the orchestrator can launch subagents, and only the four agents listed abov
 - Use `/agents` and `/models` to inspect or switch; config changes reload automatically.
 - To learn instead of build, switch to the `teacher` agent (`/agents`). It is read-only and answers project questions with grounded explanations; it is intentionally outside the orchestrator's subagent allowlist.
 - **Model mix adopted 2026-12-27 (user decision):** hybrid escalation across two providers.
-  - **Orchestrator default:** `google/gemini-4-hydrogen#high` on the user's Google API key (tier 1) — **on trial; evaluate over Step 1** (~$0.22/turn at typical orchestrator context, cache reads $0.075/M). Directional quality: Terminal-Bench 4.1 ~57% (third-party, unverified) vs GLM-5.3#high ~31% (Z.ai Code Bench) — a class above; adapted from Gemini 4 Carbon per Google's model card. Drop back to `opencode-go/glm-5.3#high` if it disappoints.
-  - **Escalation ladder:** `google/gemini-4-hydrogen#high` (default) → `google/gemini-4-hydrogen#xhigh` (hard turns) → `google/gemini-4-neon#high` (hardest sessions; ~$0.45/turn; TB 4.1 ~65%, frontier class) — switch per session via `/models` or `/swarm`.
+  - **Orchestrator default (updated 2026-12-30):** `google/gemini-helium#high` on the user's Google API key (tier 1) — same per-token pricing as `google/gemini-4-hydrogen` (`$1.50` input / `$7.50` output / `$0.075` cache read per M tokens), supports `minimal`/`low`/`medium`/`high`/`xhigh` (default `high`). Google's migration guide notes Helium at `high` matches Hydrogen's top score with >40% fewer output tokens. Directional third-party effort curve (unverified): `minimal` ~21, `low` ~25, `medium` ~40, `high` ~50 (~6.1 min/task), `xhigh` ~55 (~10.6 min/task) — making `#high` the sweet spot for orchestration since simple scoped work already runs on DeepSeek V4.1 Flash.
+  - **Escalation ladder:** `google/gemini-helium#high` (default) → `google/gemini-helium#xhigh` (hard/stuck turns) → `google/gemini-4-neon#high` (hardest sessions; ~$0.45/turn; TB 4.1 ~65%, frontier class) — switch per session via `/models` or `/swarm`. Previously `google/gemini-4-hydrogen#high` (Step 1 trial, 2026-12-27); drop back to `opencode-go/glm-5.3#high` if Google-key headroom gets tight.
   - **Reviewer:** `google/gemini-4-neon#high` permanently — judgment-dense, low volume (~$0.17/review call, ~$15–40 over phase 1).
   - **Workers (implementer/verifier/explore) stay on opencode-go deepseek** — flat subscription quota, $0 incremental, quality adequate for scoped/falsifier/recon work. Keeps Google-key volume low and Go subscription useful.
   - **Caveats:** benchmark figures are third-party and cross-harness (directional, not verified); tier-1 RPD for Neon/Carbon unverified — check the AI Studio project rate-limit view before any high-volume Neon use (reviewer volume ~2–6 calls/day is safe under any plausible tier-1 limit). GLM-5.4 on Go was evaluated and rejected: mixed benchmarks (TB 4.1 46.5 per one table), unknown Go quota, no clear gain over 5.3.
@@ -41,4 +41,4 @@ Only the orchestrator can launch subagents, and only the four agents listed abov
 
 ## Provenance
 
-Model IDs, variants, and pricing were checked against the OpenCode Go catalog and docs on 2026-12-26; Google-key models (Gemini 4 Hydrogen/Neon) re-checked against the live catalog on 2026-12-27. Benchmark comparisons are third-party and cross-harness — directional only.
+Model IDs, variants, and pricing were checked against the OpenCode Go catalog and docs on 2026-12-26; Google-key models (`gemini-4-hydrogen`/`neon`) checked on 2026-12-27 and `google/gemini-helium` checked against the live catalog + official Google docs on 2026-12-30. Benchmark comparisons are third-party and cross-harness — directional only.
