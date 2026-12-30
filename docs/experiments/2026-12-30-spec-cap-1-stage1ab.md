@@ -79,4 +79,35 @@ Weighted chance floor: `0.0317`.
    - Pre-SFT `held_out_cloze` is at chance (`3.1%`) even when `direct_completion` is `91.7%`.
    - SFT over `48` declarative-only `train_sft` dishes (`384` QA pairs) unlocks `100%` EOS compliance but only extracts `11.5–16.2%` cloze (`4.7–8.9%` gen) from `85–91%` stored declarative facts — classic declarative-storage vs QA-extraction misalignment.
 3. **SFT LR forgetting:** At `L=600`, `sft_lr=3e-4` wiped out `90/140` stored facts (`direct_completion: 72.9% → 29.2%`), while `sft_lr=1e-4` kept `85–91%` intact at `L=75/150/300`.
-4. **Stop-Go status (`SPEC-CAP-1`):** Stage 1A/1B exceeded both the `+5 pp` multi-seed confirmation trigger and the `>15 pp` Stage 1C gate (`direct_completion` spread `+79–83 pp`; `held_out_cloze` spread `+12.5 pp`). Next options before Stage 1C: confirm the informative contrasts (`L ∈ {75@16, 300@64, 600@32, 1200@16}`) on seeds `{1, 2}` and/or proceed to Stage 1C (`Dense-Large` vs `Routed-Learned` vs `Routed-Hash` vs `Routed-Random` at `L=300@64` and `L=600@32`).
+4. **Stop-Go status (`SPEC-CAP-1`):** Stage 1A/1B exceeded both the `+5 pp` multi-seed confirmation trigger and the `>15 pp` Stage 1C gate (`direct_completion` spread `+79–83 pp`; `held_out_cloze` spread `+12.5 pp`).
+
+---
+
+## 6. Multi-Seed Confirmation (`Dense-Small`, seeds `{0, 1, 2}`, L0 empirical, dev-only)
+
+Per `SPEC-CAP-1` stop-go rules and Step 2 of `docs/reviews/2026-12-30-research-assessment.md`, the four informative contrasts (`1A L=300@64`, `1A L=600@32`, `1A L=1200@16`, and `1B L=75@16`) were repeated on seeds `{1, 2}` (`37m46s` dev-only for 8 new runs; seed `0` reused via `--resume`). Seed variation (mean ± SD, `ddof=1`) is reported separately from within-seed dish-clustered bootstrap 95% CIs (`2,000` resamples over the `24` `dev_seen` dishes).
+
+### 3-Seed Mean ± SD (`dev_seen` `N=192`, `ddof=1`)
+
+| Condition | Chosen `sft_lr` (`s0, s1, s2`) | `pre_sft` `direct` | `post_sft` `direct` | `post_sft` `cloze` | `post_sft` `gen` | `unseen` `cloze` |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `1A L=300@64` (`1,200` facts) | `1e-4, 1e-4, 1e-4` | **`94.10% ± 3.66%`** | **`92.88% ± 4.73%`** | **`13.54% ± 4.54%`** | **`4.86% ± 1.83%`** | `3.99% ± 1.08%` |
+| `1A L=600@32` (`2,400` facts) | `3e-4, 1e-4, 1e-4` | **`74.65% ± 4.43%`** | `53.12% ± 21.27%` | **`8.33% ± 1.56%`** | `3.99% ± 2.10%` | `2.08% ± 0.52%` |
+| `1B L=75@16` (`300` facts) | `1e-4, 1e-4, 1e-4` | `29.86% ± 9.69%` | `19.79% ± 8.02%` | `6.08% ± 0.60%` | `5.03% ± 1.08%` | `3.47% ± 2.10%` |
+| `1A L=1200@16` (`4,800` facts) | `1e-4, 3e-4, 1e-4` | `12.50% ± 4.63%` | `5.73% ± 2.60%` | `3.99% ± 1.59%` | `2.08% ± 1.38%` | `4.51% ± 1.97%` |
+
+*(Per-seed `pre_sft direct`: `L=300@64`: `90.6 / 93.8 / 97.9%`; `L=600@32`: `72.9 / 79.7 / 71.4%`; `1B L=75@16`: `28.6 / 20.8 / 40.1%`; `L=1200@16`: `17.7 / 8.9 / 10.9%`. At `L=600@32`, seeds `1` and `2` picked `sft_lr=1e-4` and retained `69.8%` and `60.4%` post-SFT direct completion vs `29.2%` on seed `0` at `sft_lr=3e-4`.)*
+
+### 3-Seed Paired Contrasts vs `1A L=1200@16` (Cross-Seed Mean ± SD + Within-Seed Dish-Clustered 95% CIs)
+
+| Contrast vs `1A L=1200@16` | `pre_sft direct` Δ | `post_sft direct` Δ | `post_sft cloze` Δ | `post_sft gen` Δ |
+| --- | ---: | ---: | ---: | ---: |
+| `1A L=300@64` | **`+81.60 ± 7.59 pp`** *(all 3 CIs > +65 pp)* | **`+87.15 ± 6.94 pp`** *(all 3 CIs > +71 pp)* | **`+9.55 ± 3.01 pp`** *(all 3 CIs > +2 pp)* | `+2.78 ± 1.08 pp` |
+| `1A L=600@32` | **`+62.15 ± 7.96 pp`** *(all 3 CIs > +46 pp)* | `+47.40 ± 23.77 pp` *(all 3 CIs > +14 pp)* | `+4.34 ± 1.83 pp` | `+1.91 ± 3.39 pp` |
+| `1B L=75@16` | **`+17.36 ± 10.24 pp`** *(all 3 CIs > +2 pp)* | **`+14.06 ± 7.67 pp`** *(all 3 CIs ≥ 0 pp)* | `+2.08 ± 1.04 pp` | `+2.95 ± 2.17 pp` |
+
+**Multi-seed confirmation conclusion:** Both effects replicate across all 3 seeds:
+1. **Exposure dominates:** raising `16 → 64` occurrences lifts `pre_sft direct` by **`+81.6 ± 7.6 pp`** and `post_sft cloze` by **`+9.55 ± 3.01 pp`** (`13.5%` vs `4.0%`, all 3 seeds' 95% CIs strictly positive).
+2. **Load/interference (and filler-share) is smaller but consistently positive across all 3 seeds:** `1B L=75@16` beats `1A L=1200@16` by **`+17.4 ± 10.2 pp`** on `pre_sft direct` (every seed's 95% CI > 0).
+3. **`L=600@32` (`74.7% ± 4.4%` pre-SFT direct) and `L=300@64` (`94.1% ± 3.7%` pre-SFT direct)** are confirmed as stable, low-variance Stage 1C operating points for comparing `Dense-Small`, `Dense-Large`, `Routed-Learned`, `Routed-Hash`, and `Routed-Random`.
+
