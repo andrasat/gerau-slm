@@ -651,3 +651,52 @@ def test_p6_retrieval_and_faithfulness_bounds_property(n_queries: int, seed: int
         )
     else:
         assert faith["correct_grounded_rate"] == 0.0
+
+
+def test_p7_boundary_decimal_matching_and_utf8_safe_truncation():
+    """Review B7 & D8: decimal-safe matching, UTF-8-safe truncation, gold preservation."""
+    from slm.rag import contains_normalized_answer, render_rag_prompt
+
+    # B7: decimal and word-boundary safety.
+    assert contains_normalized_answer("1.5 sdt garam", "1") is False
+    assert contains_normalized_answer("1.5 sdt garam", "5") is False
+    assert contains_normalized_answer("21 g gula", "1 g") is False
+    assert contains_normalized_answer("1 g gula", "1 g") is True
+    assert contains_normalized_answer("1.5 sdt garam", "1.5 sdt") is True
+
+    faith = evidence_faithfulness(
+        [
+            {"predicted": "1", "correct": False},
+            {"predicted": "1.5 sdt", "correct": True},
+            {"predicted": "180°C", "correct": True},
+        ],
+        [
+            ["Tambahkan 1.5 sdt garam."],
+            ["Tambahkan 1,5 sendok teh garam."],
+            ["Panggang pada suhu 180 C selama 20 menit."],
+        ],
+        langs=["id", "id", "id"],
+    )
+    assert faith["grounded_predictions"] == 2
+    assert faith["correct_grounded"] == 2
+
+    # D8: UTF-8 multibyte truncation must never emit U+FFFD or stall.
+    tok = ByteTokenizer()
+    multibyte_ctx = ("Bake at 180°C with ½ cup 🍲 broth. " * 20)
+    multibyte_q = ("What temperature (°C) and ½ amount 🍲? " * 10)
+    prompt, rendered = render_rag_prompt(
+        multibyte_q,
+        [multibyte_ctx, "Distractor 180°C ½ 🍲 " * 10, "Gold ½ tsp 180°C 🍲"],
+        tok,
+        max_context_tokens=40,
+        max_question_tokens=30,
+        max_answer_tokens=16,
+        max_total_tokens=96,
+    )
+    assert "\ufffd" not in prompt
+    assert len(tok.encode(prompt)) <= 80
+    # Fair-share context allocation keeps all 3 contexts represented (gold not dropped).
+    assert len(rendered) == 3
+    for ctx in rendered:
+        assert "\ufffd" not in ctx
+        assert ctx in prompt

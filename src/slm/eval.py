@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -17,9 +18,10 @@ import torch
 import torch.nn.functional as F
 
 from slm.corpus import normalize_quantity_text
-from slm.data import SyntheticEvalProbe, SyntheticPools
+from slm.data import EncodedExample, SyntheticEvalProbe, SyntheticPools
 from slm.model import TransformerLM
 from slm.routing import RoutedFFN, compute_routing_stats
+from slm.train import evaluate_lm_loss
 
 __all__ = [
     "bits_above_chance",
@@ -30,12 +32,128 @@ __all__ = [
     "evaluate_cloze",
     "evaluate_generative_qa",
     "inspect_routing",
+    "measure_expert_ablation",
     "normalize_answer",
     "paired_bootstrap_ci",
     "summarize_across_seeds",
 ]
 
 _TRAILING_PUNCTUATION = ".,;:!? \t\n\r\f\v"
+
+# Decision D4 (review B8): unit synonym, spacing, and degree-symbol folding
+# applied only immediately after a numeric quantity so dish/ingredient names
+# are never altered.
+_UNIT_CANONICAL_COMMON: dict[str, str] = {
+    "c": "c",
+    "deg c": "c",
+    "degrees c": "c",
+    "degree c": "c",
+    "derajat c": "c",
+    "derajat celsius": "c",
+    "derajat celcius": "c",
+    "celsius": "c",
+    "celcius": "c",
+    "f": "f",
+    "deg f": "f",
+    "degrees f": "f",
+    "degree f": "f",
+    "derajat f": "f",
+    "fahrenheit": "f",
+    "g": "g",
+    "gr": "g",
+    "grm": "g",
+    "gram": "g",
+    "grams": "g",
+    "kg": "kg",
+    "kilo": "kg",
+    "kilogram": "kg",
+    "kilograms": "kg",
+    "ml": "ml",
+    "cc": "ml",
+    "milliliter": "ml",
+    "milliliters": "ml",
+    "millilitre": "ml",
+    "millilitres": "ml",
+    "l": "l",
+    "liter": "l",
+    "liters": "l",
+    "litre": "l",
+    "litres": "l",
+}
+_UNIT_CANONICAL_BY_LANG: dict[str, dict[str, str]] = {
+    "en": {
+        **_UNIT_CANONICAL_COMMON,
+        "min": "minutes",
+        "mins": "minutes",
+        "minute": "minutes",
+        "minutes": "minutes",
+        "hr": "hours",
+        "hrs": "hours",
+        "hour": "hours",
+        "hours": "hours",
+        "sec": "seconds",
+        "secs": "seconds",
+        "second": "seconds",
+        "seconds": "seconds",
+        "tsp": "tsp",
+        "tsps": "tsp",
+        "teaspoon": "tsp",
+        "teaspoons": "tsp",
+        "tbsp": "tbsp",
+        "tbsps": "tbsp",
+        "tablespoon": "tbsp",
+        "tablespoons": "tbsp",
+        "cup": "cup",
+        "cups": "cup",
+        "oz": "oz",
+        "ounce": "oz",
+        "ounces": "oz",
+        "lb": "lb",
+        "lbs": "lb",
+        "pound": "lb",
+        "pounds": "lb",
+    },
+    "id": {
+        **_UNIT_CANONICAL_COMMON,
+        "mnt": "menit",
+        "menit": "menit",
+        "min": "menit",
+        "mins": "menit",
+        "jam": "jam",
+        "dtk": "detik",
+        "detik": "detik",
+        "sdt": "sdt",
+        "sendok teh": "sdt",
+        "sdm": "sdm",
+        "sendok makan": "sdm",
+        "bh": "buah",
+        "buah": "buah",
+        "btr": "butir",
+        "butir": "butir",
+        "lbr": "lembar",
+        "lembar": "lembar",
+        "btg": "batang",
+        "batang": "batang",
+        "siung": "siung",
+        "gelas": "gelas",
+        "cangkir": "cangkir",
+    },
+}
+
+
+def _build_unit_regex(unit_map: Mapping[str, str]) -> re.Pattern[str]:
+    # Sort longest-first so multi-word units ("sendok teh", "degrees c") match
+    # before single-letter abbreviations ("c", "g").
+    alts = "|".join(re.escape(k) for k in sorted(unit_map, key=len, reverse=True))
+    return re.compile(
+        rf"(?<![a-z0-9.])(\d+(?:\.\d+)?)\s*(?:°\s*([cf])|({alts}))(?![a-z0-9])"
+    )
+
+
+_UNIT_REGEX_BY_LANG: dict[str, re.Pattern[str]] = {
+    lang: _build_unit_regex(umap)
+    for lang, umap in _UNIT_CANONICAL_BY_LANG.items()
+}
 _PREDICTION_KEYS = (
     "dish_id",
     "fact_type",
@@ -88,11 +206,30 @@ def _validate_probes(
 
 
 def normalize_answer(text: str, *, lang: str = "en") -> str:
-    """Normalize an answer string: case, whitespace, trailing punctuation."""
+    """Normalize an answer string: case, whitespace, trailing punctuation, and units.
+
+    Applies Decision D4 unit-synonym, number-unit spacing, and ``°C``/``°F``
+    canonicalization strictly after numeric quantities, remaining idempotent.
+    """
     if not isinstance(text, str):
         raise ValueError(f"text must be a str, got {type(text).__name__}")
+    if lang not in _UNIT_CANONICAL_BY_LANG:
+        raise ValueError(f"lang must be 'en' or 'id', got {lang!r}")
     collapsed = " ".join(text.strip().lower().split())
-    return collapsed.rstrip(_TRAILING_PUNCTUATION)
+    stripped = collapsed.rstrip(_TRAILING_PUNCTUATION)
+    unit_map = _UNIT_CANONICAL_BY_LANG[lang]
+    unit_re = _UNIT_REGEX_BY_LANG[lang]
+
+    def _replace_unit(match: re.Match[str]) -> str:
+        num = match.group(1)
+        deg = match.group(2)
+        if deg is not None:
+            return f"{num} {deg}"
+        unit = match.group(3)
+        return f"{num} {unit_map[unit]}"
+
+    folded = unit_re.sub(_replace_unit, stripped)
+    return " ".join(folded.split()).rstrip(_TRAILING_PUNCTUATION)
 
 
 def chance_floor(pool_size: int) -> float:
@@ -391,9 +528,14 @@ def _score_qa_probe(
     if tokenizer.eos_id in new_ids:
         new_ids = new_ids[: new_ids.index(tokenizer.eos_id)]
     predicted = tokenizer.decode(new_ids)
-    correct = _normalize_qa_answer(
-        predicted, probe.eval_lang
-    ) == _normalize_qa_answer(probe.answer, probe.eval_lang)
+    norm_existing = getattr(probe, "normalized_answer", None)
+    if isinstance(norm_existing, str) and norm_existing:
+        # Avoid double-running normalize_quantity_text on already-normalized
+        # natural probe answers (review B2: "1.125" -> "1125" in lang="id").
+        expected_norm = normalize_answer(norm_existing, lang=probe.eval_lang)
+    else:
+        expected_norm = _normalize_qa_answer(probe.answer, probe.eval_lang)
+    correct = _normalize_qa_answer(predicted, probe.eval_lang) == expected_norm
     return _make_record(probe, predicted, correct)
 
 
@@ -436,11 +578,14 @@ def inspect_routing(
     model: TransformerLM,
     tokenizer: Any,
     probes: Sequence[SyntheticEvalProbe],
+    *,
+    align_trailing_space: bool | None = None,
 ) -> dict[str, Any]:
-    """Aggregate per-layer routing stats over probes overall and by eval_lang."""
+    """Aggregate per-layer routing stats over probes overall and by slice."""
+    probe_list = _validate_probes(probes)
+    align = _should_align_trailing_space(tokenizer, align_trailing_space)
     if model.config.routed_layers == ():
         return {}
-    probe_list = _validate_probes(probes)
 
     routed_layers: list[tuple[int, RoutedFFN]] = []
     for layer_idx, block in enumerate(model.blocks):
@@ -453,6 +598,7 @@ def inspect_routing(
         layer_idx: [] for layer_idx, _ in routed_layers
     }
     by_lang: dict[str, dict[int, list[torch.Tensor]]] = {}
+    by_fact_type: dict[str, dict[int, list[torch.Tensor]]] = {}
     captured: dict[int, torch.Tensor] = {}
 
     def make_hook(layer_idx: int):
@@ -470,7 +616,14 @@ def inspect_routing(
             handles.append(ffn.register_forward_hook(make_hook(layer_idx)))
         with torch.no_grad():
             for probe in probe_list:
-                p_ids = tokenizer.encode(probe.prompt)
+                prompt_text = probe.prompt
+                if (
+                    align
+                    and prompt_text.endswith(" ")
+                    and len(prompt_text) > 1
+                ):
+                    prompt_text = prompt_text[:-1]
+                p_ids = tokenizer.encode(prompt_text)
                 if len(p_ids) < 1:
                     raise ValueError("prompt must encode to at least one token")
                 prompt_tensor = torch.tensor([p_ids], dtype=torch.long)
@@ -479,10 +632,15 @@ def inspect_routing(
                     probe.eval_lang,
                     {layer_idx: [] for layer_idx, _ in routed_layers},
                 )
+                fact_lists = by_fact_type.setdefault(
+                    probe.fact_type,
+                    {layer_idx: [] for layer_idx, _ in routed_layers},
+                )
                 for layer_idx, _ in routed_layers:
                     indices = captured[layer_idx]
                     overall[layer_idx].append(indices)
                     lang_lists[layer_idx].append(indices)
+                    fact_lists[layer_idx].append(indices)
     finally:
         for handle in handles:
             handle.remove()
@@ -506,6 +664,116 @@ def inspect_routing(
         "by_eval_lang": {
             lang: layer_stats(by_lang[lang]) for lang in sorted(by_lang)
         },
+        "by_fact_type": {
+            fact_type: layer_stats(by_fact_type[fact_type])
+            for fact_type in sorted(by_fact_type)
+        },
+    }
+
+
+def measure_expert_ablation(
+    model: TransformerLM,
+    examples: Sequence[EncodedExample],
+    *,
+    pad_id: int,
+    batch_size: int = 8,
+    max_batches: int | None = None,
+) -> dict[str, Any]:
+    """Zero each routed expert in turn and report the LM-loss increase."""
+    if isinstance(examples, (str, bytes, bytearray)):
+        raise ValueError("examples must be a non-empty sequence of EncodedExample")
+    try:
+        example_list = tuple(examples)
+    except TypeError as exc:
+        raise ValueError("examples must be a non-empty sequence") from exc
+    if not example_list:
+        raise ValueError("examples must be non-empty")
+    _require_int("pad_id", pad_id, minimum=0)
+    _require_int("batch_size", batch_size, minimum=1)
+    if max_batches is not None:
+        _require_int("max_batches", max_batches, minimum=1)
+
+    if model.config.routed_layers == ():
+        return {}
+    routed_layers: list[tuple[int, RoutedFFN]] = []
+    for layer_idx, block in enumerate(model.blocks):
+        if isinstance(block.ffn, RoutedFFN):
+            routed_layers.append((layer_idx, block.ffn))
+    if not routed_layers:
+        return {}
+
+    # Review A2: snapshot RandomRouter._gen states so baseline and every
+    # ablated pass use common random numbers (deterministic, zero RNG noise),
+    # and always restore the caller's RNG state in the outer finally block.
+    random_routers = [
+        ffn.router
+        for _, ffn in routed_layers
+        if hasattr(ffn.router, "_gen")
+        and isinstance(ffn.router._gen, torch.Generator)
+    ]
+    saved_gen_states = [r._gen.get_state().clone() for r in random_routers]
+
+    def _restore_random_routers() -> None:
+        for router, state in zip(random_routers, saved_gen_states):
+            router._gen.set_state(state.clone())
+
+    was_training = model.training
+    model.eval()
+    try:
+        _restore_random_routers()
+        baseline = evaluate_lm_loss(
+            model,
+            example_list,
+            pad_id=pad_id,
+            batch_size=batch_size,
+            max_batches=max_batches,
+        )
+        layers: dict[str, dict[str, Any]] = {}
+        summary: dict[str, dict[str, Any]] = {}
+        for layer_idx, ffn in routed_layers:
+            layer_name = f"layer_{layer_idx}"
+            layer_experts: dict[str, dict[str, float]] = {}
+            for e in range(ffn.n_experts):
+                with torch.no_grad():
+                    orig = ffn.w_down.data[e].clone()
+                    ffn.w_down.data[e].zero_()
+                try:
+                    _restore_random_routers()
+                    ablated = evaluate_lm_loss(
+                        model,
+                        example_list,
+                        pad_id=pad_id,
+                        batch_size=batch_size,
+                        max_batches=max_batches,
+                    )
+                finally:
+                    with torch.no_grad():
+                        ffn.w_down.data[e].copy_(orig)
+                layer_experts[str(e)] = {
+                    "ablated_lm_loss": ablated,
+                    "delta_lm_loss": ablated - baseline,
+                }
+            layers[layer_name] = layer_experts
+            deltas = {
+                key: entry["delta_lm_loss"]
+                for key, entry in layer_experts.items()
+            }
+            most_critical = max(deltas, key=deltas.__getitem__)
+            least_critical = min(deltas, key=deltas.__getitem__)
+            summary[layer_name] = {
+                "max_delta_lm_loss": deltas[most_critical],
+                "min_delta_lm_loss": deltas[least_critical],
+                "mean_delta_lm_loss": sum(deltas.values()) / len(deltas),
+                "most_critical_expert": most_critical,
+                "least_critical_expert": least_critical,
+            }
+    finally:
+        _restore_random_routers()
+        model.train(was_training)
+    return {
+        "baseline_lm_loss": baseline,
+        "layers": layers,
+        "summary": summary,
     }
 
 

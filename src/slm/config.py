@@ -69,11 +69,16 @@ class ModelConfig:
         _require_int("ffn_hidden", self.ffn_hidden, 1, 65536)
         _require_int("vocab_size", self.vocab_size, 1, 1_000_000)
         _require_int("context_length", self.context_length, 1, 65536)
-        # Routing-shape fields are type-checked always; their bounds apply only
-        # when routing is enabled (dense configs use the zero defaults).
-        _require_int("n_experts", self.n_experts)
-        _require_int("top_k", self.top_k)
-        _require_int("expert_hidden", self.expert_hidden)
+        # Routing-shape fields are type-checked and non-negative always;
+        # active routing bounds apply when routing is enabled.
+        _require_int("n_experts", self.n_experts, 0)
+        _require_int("top_k", self.top_k, 0)
+        _require_int("expert_hidden", self.expert_hidden, 0)
+
+        if self.head_dim % 2 != 0:
+            raise ValueError(
+                f"head_dim must be even for RoPE, got {self.head_dim}"
+            )
 
         if isinstance(self.dropout, bool) or not isinstance(self.dropout, (int, float)):
             raise ValueError(f"dropout must be a real number, got {self.dropout!r}")
@@ -86,8 +91,12 @@ class ModelConfig:
             )
 
         # Normalise to an immutable tuple so callers can pass a list by mistake.
-        if self.routed_layers is None:
-            raise ValueError("routed_layers must be an iterable of ints, got None")
+        if self.routed_layers is None or isinstance(
+            self.routed_layers, (str, bytes, bytearray)
+        ):
+            raise ValueError(
+                f"routed_layers must be an iterable of ints, got {self.routed_layers!r}"
+            )
         try:
             self.routed_layers = tuple(self.routed_layers)
         except TypeError as exc:
@@ -189,7 +198,13 @@ class ParamCounts:
 
 
 def router_params(cfg: ModelConfig) -> int:
-    """Gate parameters: one bias-free d_model x n_experts matrix per routed layer."""
+    """Gate parameters: one bias-free d_model x n_experts matrix per routed layer.
+
+    Only ``router_type == "learned"`` carries trainable router weights;
+    ``hash`` and ``random`` routers have zero parameters (plan §1.2/§1.3).
+    """
+    if not cfg.routed_layers or cfg.router_type != "learned":
+        return 0
     return len(cfg.routed_layers) * cfg.d_model * cfg.n_experts
 
 
@@ -201,10 +216,10 @@ def count_params(cfg: ModelConfig) -> ParamCounts:
       * RMSNorm (pre-attention + pre-FFN):          2 * d_model
       * dense FFN (up + down matrices, GELU):       2 * d_model * ffn_hidden
       * routed FFN (replaces the dense FFN on routed layers):
-          router weights:                          d_model * n_experts
+          router weights (learned only):           d_model * n_experts (0 for hash/random)
           stored expert parameters:                n_experts * 2 * d_model * expert_hidden
           active per token:                        top_k * 2 * d_model * expert_hidden
-                                                   + d_model * n_experts (router always runs)
+                                                   + router weights
     Global parameters:
       * final RMSNorm:                             d_model
       * tied embedding / LM head:                  vocab_size * d_model
@@ -221,7 +236,7 @@ def count_params(cfg: ModelConfig) -> ParamCounts:
         norms = 2 * d
 
         if layer in routed_set:
-            router = d * cfg.n_experts
+            router = d * cfg.n_experts if cfg.router_type == "learned" else 0
             stored_experts = cfg.n_experts * 2 * d * cfg.expert_hidden
             active_experts = cfg.top_k * 2 * d * cfg.expert_hidden
             non_embedding += attention + norms + router + stored_experts

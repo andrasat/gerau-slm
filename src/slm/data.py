@@ -1091,8 +1091,17 @@ def build_pretrain_dataset(
     context_length: int = 256,
     token_budget: int = 4_000_000,
     seed: int = 0,
+    require_all_facts: bool = False,
 ) -> tuple[tuple[EncodedExample, ...], dict[str, Any]]:
-    """Build the exact-budget packed pretraining dataset from a corpus."""
+    """Build an exact-budget, document-granular packed pretraining dataset.
+
+    Every included fact-bearing document is placed whole inside a single
+    ``context_length + 1`` token window (zero cross-window straddling of
+    synthetic facts), and remaining tail slots in each window are filled with
+    bilingual filler tokens so all ``token_budget`` tokens are non-padding
+    tokens.  When ``require_all_facts`` is True, raises ``ValueError`` if any
+    fact-bearing document cannot fit whole within ``token_budget``.
+    """
     if not isinstance(corpus, SyntheticCorpus):
         raise ValueError(
             f"corpus must be a SyntheticCorpus, got {type(corpus).__name__}"
@@ -1100,99 +1109,160 @@ def build_pretrain_dataset(
     _require_int("context_length", context_length, minimum=1)
     _require_int("token_budget", token_budget, minimum=1)
     _require_int("seed", seed)
+    if not isinstance(require_all_facts, bool):
+        raise ValueError(
+            f"require_all_facts must be a bool, got {require_all_facts!r}"
+        )
     if token_budget < context_length:
         raise ValueError("token_budget must be >= context_length")
     if token_budget % context_length != 0:
         raise ValueError("token_budget must be divisible by context_length")
 
     rng = random.Random(seed)
-    target_tokens = token_budget + 1
+    n_sequences = token_budget // context_length
+    window_len = context_length + 1
+
     docs = list(corpus.pretrain_docs)
     rng.shuffle(docs)
 
-    # Each stream is (kind, lang, token_ids).
-    streams: list[tuple[str, str, list[int]]] = []
-    total_tokens = 0
+    # Assign fact-bearing documents whole to windows using a shuffled
+    # round-robin order so facts are spread evenly across all windows and
+    # never straddle a context boundary.
+    window_order = list(range(n_sequences))
+    rng.shuffle(window_order)
+    windows_whole: list[list[tuple[str, str, list[int]]]] = [
+        [] for _ in range(n_sequences)
+    ]
+    window_used = [0] * n_sequences
+    # Track candidate windows with remaining capacity to avoid O(N^2) scans.
+    active_windows = list(window_order)
+    cursor = 0
+    pretrain_docs_used = 0
+    fact_docs_dropped = 0
 
     for _, lang, text in docs:
         if lang not in _SYNTHETIC_EVAL_LANGS:
             raise ValueError(f"unsupported doc lang {lang!r}")
-        if total_tokens >= target_tokens:
-            break
         ids = list(tokenizer.encode(text, add_eos=True))
         if not ids:
             continue
-        remaining = target_tokens - total_tokens
-        if len(ids) > remaining:
-            ids = ids[:remaining]
-        streams.append(("fact", lang, ids))
-        total_tokens += len(ids)
+        if len(ids) > window_len:
+            if require_all_facts:
+                raise ValueError(
+                    f"fact document length {len(ids)} exceeds window_len={window_len}"
+                )
+            ids = ids[:window_len]
 
-    if total_tokens < target_tokens:
-        filler_by_lang: dict[str, list[str]] = {
-            lang: [text for doc_lang, text in corpus.filler_docs if doc_lang == lang]
-            for lang in _SYNTHETIC_EVAL_LANGS
-        }
-        available_langs = [lang for lang in _SYNTHETIC_EVAL_LANGS if filler_by_lang[lang]]
-        if not available_langs:
-            raise ValueError("corpus.filler_docs has no usable filler texts")
+        placed = False
+        if active_windows:
+            n_active = len(active_windows)
+            for offset in range(n_active):
+                idx_pos = (cursor + offset) % n_active
+                w = active_windows[idx_pos]
+                if window_used[w] + len(ids) <= window_len:
+                    windows_whole[w].append(("fact", lang, ids))
+                    window_used[w] += len(ids)
+                    pretrain_docs_used += 1
+                    placed = True
+                    if window_used[w] >= window_len:
+                        active_windows.pop(idx_pos)
+                        if active_windows:
+                            cursor = idx_pos % len(active_windows)
+                        else:
+                            cursor = 0
+                    else:
+                        cursor = (idx_pos + 1) % n_active
+                    break
+        if not placed:
+            fact_docs_dropped += 1
+            if require_all_facts:
+                raise ValueError(
+                    f"token_budget={token_budget} cannot fit all "
+                    f"{len(docs)} fact-bearing documents without straddling "
+                    f"(placed {pretrain_docs_used})"
+                )
 
-        bags: dict[str, list[str]] = {}
-        for lang in available_langs:
-            bags[lang] = []
+    filler_by_lang: dict[str, list[str]] = {
+        lang: [text for doc_lang, text in corpus.filler_docs if doc_lang == lang]
+        for lang in _SYNTHETIC_EVAL_LANGS
+    }
+    available_langs = [
+        lang for lang in _SYNTHETIC_EVAL_LANGS if filler_by_lang[lang]
+    ]
+    needs_filler = any(used < window_len for used in window_used)
+    if needs_filler and not available_langs:
+        raise ValueError("corpus.filler_docs has no usable filler texts")
 
-        def next_filler(lang: str) -> list[int]:
-            if not bags[lang]:
-                bag = list(filler_by_lang[lang])
-                rng.shuffle(bag)
-                bags[lang] = bag
-            while bags[lang]:
-                text = bags[lang].pop()
-                ids = list(tokenizer.encode(text, add_eos=True))
-                if ids:
-                    return ids
-            raise ValueError(f"no usable filler texts for lang {lang!r}")
+    bags: dict[str, list[str]] = {lang: [] for lang in available_langs}
 
-        cycle = 0
-        while total_tokens < target_tokens:
+    def next_filler(lang: str) -> list[int]:
+        if not bags[lang]:
+            bag = list(filler_by_lang[lang])
+            rng.shuffle(bag)
+            bags[lang] = bag
+        while bags[lang]:
+            text = bags[lang].pop()
+            ids = list(tokenizer.encode(text, add_eos=True))
+            if ids:
+                return ids
+        raise ValueError(f"no usable filler texts for lang {lang!r}")
+
+    cycle = 0
+    filler_docs_used = 0
+    fact_by_lang = {"en": 0, "id": 0}
+    filler_by_lang_tokens = {"en": 0, "id": 0}
+    packed_list: list[EncodedExample] = []
+
+    for w in range(n_sequences):
+        whole_items = windows_whole[w]
+        used = window_used[w]
+        tail_item: tuple[str, str, list[int]] | None = None
+        while used < window_len:
             lang = available_langs[cycle % len(available_langs)]
             cycle += 1
             ids = next_filler(lang)
-            remaining = target_tokens - total_tokens
-            if len(ids) > remaining:
-                ids = ids[:remaining]
-            streams.append(("filler", lang, ids))
-            total_tokens += len(ids)
+            filler_docs_used += 1
+            remaining = window_len - used
+            if len(ids) <= remaining:
+                whole_items.append(("filler", lang, ids))
+                used += len(ids)
+            else:
+                tail_item = ("filler", lang, ids[:remaining])
+                used += remaining
 
-    # Interleave fact-bearing and filler documents across the whole packed stream.
-    # Every stream except possibly the final truncated one already ends with EOS,
-    # so shuffling the head keeps packing length and token accounting exact.
-    if len(streams) > 1:
-        head = streams[:-1]
-        tail = streams[-1]
-        rng.shuffle(head)
-        streams = [*head, tail]
+        # Randomize document positions inside each window while keeping any
+        # truncated filler piece at the very end so every fact doc stays whole.
+        if len(whole_items) > 1:
+            rng.shuffle(whole_items)
+        window_items = (
+            [*whole_items, tail_item] if tail_item is not None else whole_items
+        )
 
-    fact_by_lang = {"en": 0, "id": 0}
-    filler_by_lang_tokens = {"en": 0, "id": 0}
-    budget_remaining = token_budget
-    for kind, lang, ids in streams:
-        if budget_remaining <= 0:
-            break
-        take = min(len(ids), budget_remaining)
-        if kind == "fact":
-            fact_by_lang[lang] += take
-        else:
-            filler_by_lang_tokens[lang] += take
-        budget_remaining -= take
+        tokens: list[int] = []
+        input_remaining = context_length
+        for kind, lang, ids in window_items:
+            tokens.extend(ids)
+            if input_remaining > 0:
+                take = min(len(ids), input_remaining)
+                if kind == "fact":
+                    fact_by_lang[lang] += take
+                else:
+                    filler_by_lang_tokens[lang] += take
+                input_remaining -= take
 
-    packed = pack_sequences(
-        [ids for _, _, ids in streams],
-        context_length=context_length,
-        eos_id=tokenizer.eos_id,
-    )
-    n_sequences = token_budget // context_length
-    packed = packed[:n_sequences]
+        if len(tokens) != window_len:
+            raise RuntimeError(
+                f"internal packing error: expected {window_len} tokens, got {len(tokens)}"
+            )
+        packed_list.append(
+            EncodedExample(
+                input_ids=tuple(tokens[:-1]),
+                target_ids=tuple(tokens[1:]),
+            )
+        )
+
+    rng.shuffle(packed_list)
+    packed = tuple(packed_list)
 
     fact_tokens = sum(fact_by_lang.values())
     filler_tokens = sum(filler_by_lang_tokens.values())
@@ -1201,12 +1271,17 @@ def build_pretrain_dataset(
         "token_budget": token_budget,
         "total_tokens": len(packed) * context_length,
         "n_sequences": len(packed),
+        "packing_mode": "document_granular",
+        "straddled_fact_docs": 0,
+        "fact_docs_total": len(corpus.pretrain_docs),
+        "fact_docs_dropped": fact_docs_dropped,
+        "all_fact_docs_included": fact_docs_dropped == 0,
         "fact_bearing_tokens": fact_tokens,
         "filler_tokens": filler_tokens,
         "fact_bearing_tokens_by_lang": fact_by_lang,
         "filler_tokens_by_lang": filler_by_lang_tokens,
-        "pretrain_docs_used": sum(1 for kind, _, _ in streams if kind == "fact"),
-        "filler_docs_used": sum(1 for kind, _, _ in streams if kind == "filler"),
+        "pretrain_docs_used": pretrain_docs_used,
+        "filler_docs_used": filler_docs_used,
         "seed": seed,
     }
     return packed, stats

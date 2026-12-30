@@ -48,19 +48,27 @@ def test_dense_large_params():
     assert counts.active_non_embedding == counts.non_embedding
 
 
-@pytest.mark.parametrize("router_type", ["learned", "hash", "random"])
-def test_routed_params_same_shape_for_every_router(router_type):
-    counts = count_params(routed(router_type))
-    assert counts.non_embedding == 7_872_768
-    assert counts.embedding == 3_072_000
-    assert counts.total == 10_944_768
-    assert counts.active_non_embedding == 4_727_040
+def test_routed_params_router_type_aware():
+    learned = count_params(routed("learned"))
+    assert learned.non_embedding == 7_872_768
+    assert learned.embedding == 3_072_000
+    assert learned.total == 10_944_768
+    assert learned.active_non_embedding == 4_727_040
+
+    for router_type in ("hash", "random"):
+        counts = count_params(routed(router_type))
+        assert counts.non_embedding == 7_867_648
+        assert counts.embedding == 3_072_000
+        assert counts.total == 10_939_648
+        assert counts.active_non_embedding == 4_721_920
+        assert router_params(routed(router_type)) == 0
 
 
 def test_router_param_count():
     cfg = routed("learned")
     # 4 routed layers x (d_model=256 x n_experts=5) gate weights.
     assert router_params(cfg) == 4 * (256 * 5) == 5_120
+    assert router_params(dense_small()) == 0
 
 
 def test_routed_active_matches_dense_small_within_0_2_percent():

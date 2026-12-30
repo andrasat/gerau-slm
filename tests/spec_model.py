@@ -181,8 +181,6 @@ def test_p1_param_count_tied_weights_and_no_bias(cfg: ModelConfig):
     assert model.lm_head.weight is model.tok_emb.weight
     total_params = sum(p.numel() for p in model.parameters())
     expected = count_params(cfg).total
-    if cfg.routed_layers and cfg.router_type in ("hash", "random"):
-        expected -= router_params(cfg)
     assert total_params == expected
     for name, param in model.named_parameters():
         assert not name.endswith(".bias"), f"unexpected bias parameter: {name}"
@@ -260,17 +258,16 @@ def test_p3_forward_shape_and_finite_logits(cfg: ModelConfig, batch_size: int, d
 
 
 def test_p3_invalid_configs_and_inputs_raise_value_error():
-    odd_head_cfg = ModelConfig(
-        n_layers=1,
-        ffn_hidden=16,
-        vocab_size=32,
-        context_length=8,
-        d_model=6,
-        n_heads=2,
-        head_dim=3,
-    )
-    with pytest.raises(ValueError):
-        TransformerLM(odd_head_cfg)
+    with pytest.raises(ValueError, match="head_dim"):
+        ModelConfig(
+            n_layers=1,
+            ffn_hidden=16,
+            vocab_size=32,
+            context_length=8,
+            d_model=6,
+            n_heads=2,
+            head_dim=3,
+        )
 
     cfg = ModelConfig(
         n_layers=1,
@@ -442,14 +439,18 @@ def test_p4_routed_controls_share_per_seed_trunk_and_expert_init(seed: int):
         for rt in ("learned", "hash", "random")
     ]
     models = []
+    post_rng_states = []
     for c in cfgs:
         torch.manual_seed(seed)
         models.append(TransformerLM(c))
+        post_rng_states.append(torch.random.get_rng_state())
 
     ref = dict(models[0].named_parameters())
     for other in models[1:]:
         for name, param in other.named_parameters():
             assert torch.equal(param, ref[name]), f"shared param {name} differed across router controls"
+    for state in post_rng_states[1:]:
+        assert torch.equal(state, post_rng_states[0]), "post-init global RNG state differed across router controls"
 
 
 # ---------------------------------------------------------------------------

@@ -26,6 +26,16 @@ Required public interface (`src/slm/eval.py`):
       model: TransformerLM,
       tokenizer: Any,
       probes: Sequence[SyntheticEvalProbe],
+      *,
+      align_trailing_space: bool | None = None,
+  ) -> dict[str, Any]: ...
+  def measure_expert_ablation(
+      model: TransformerLM,
+      examples: Sequence[EncodedExample],
+      *,
+      pad_id: int,
+      batch_size: int = 8,
+      max_batches: int | None = None,
   ) -> dict[str, Any]: ...
   def paired_bootstrap_ci(
       scores_a: Sequence[float | int | bool],
@@ -63,7 +73,7 @@ P4 (L2): Generative QA & routing inspection contract:
     - evaluate_generative_qa returns exact-match accuracy in [0, 1] and matching slices
       (supporting both SyntheticEvalProbe and NaturalEvalProbe with EN/ID quantity norm).
     - inspect_routing returns empty dict for dense models, and per-layer counts, entropy,
-      effective_experts (overall and by eval_lang) for routed models.
+      effective_experts (overall, by eval_lang, and by fact_type) for routed models.
 P5 (L2, Hypothesis): Paired bootstrap CI & cross-seed summary invariants:
     - paired_bootstrap_ci(scores_a, scores_b) preserves item pairing: identical paired
       sequences yield mean == 0.0, ci_low == 0.0, ci_high == 0.0 identically;
@@ -72,6 +82,10 @@ P5 (L2, Hypothesis): Paired bootstrap CI & cross-seed summary invariants:
 P6 (L2 + L3): Cross-lingual matrix & frozen eval manifest determinism:
     - cross_lingual_matrix partitions predictions cleanly into "<lang_condition>-><eval_lang>".
     - build_frozen_eval_manifest produces deterministic SHA-256 hashes per split and overall.
+P7 (L2): Expert-ablation diagnostic contract (Step 7, plan §1.3):
+    - measure_expert_ablation returns empty dict for dense models; for routed models returns
+      baseline_lm_loss and per-(layer, expert) delta_lm_loss, leaving all model parameters
+      and model.training state bit-for-bit unchanged after return (restored in finally).
 """
 
 from __future__ import annotations
@@ -95,6 +109,7 @@ from slm.eval import (
     evaluate_cloze,
     evaluate_generative_qa,
     inspect_routing,
+    measure_expert_ablation,
     normalize_answer,
     paired_bootstrap_ci,
     summarize_across_seeds,
@@ -127,6 +142,22 @@ def test_p1_normalize_answer_examples():
     assert normalize_answer("  VelFruit.  ", lang="en") == "velfruit"
     assert normalize_answer("195   C!", lang="id") == "195 c"
     assert normalize_answer("25 menit,", lang="id") == "25 menit"
+    # Decision D4 / review B8: unit synonyms, spacing, and °C folding.
+    assert normalize_answer("180°C", lang="en") == "180 c"
+    assert normalize_answer("180 °C", lang="id") == "180 c"
+    assert normalize_answer("180 degrees C", lang="en") == "180 c"
+    assert normalize_answer("200gr", lang="id") == "200 g"
+    assert normalize_answer("200 gram", lang="id") == "200 g"
+    assert normalize_answer("200 g", lang="en") == "200 g"
+    assert normalize_answer("1.5 sendok teh", lang="id") == "1.5 sdt"
+    assert normalize_answer("2 sendok makan", lang="id") == "2 sdm"
+    assert normalize_answer("2 tablespoons", lang="en") == "2 tbsp"
+    assert normalize_answer("25 min", lang="en") == "25 minutes"
+    assert normalize_answer("25 mnt", lang="id") == "25 menit"
+    # Idempotence on Unicode temperature & unit forms.
+    for s, l in [("180°C", "en"), ("200gr", "id"), ("1.5 sendok teh", "id"), ("25 min", "en")]:
+        once = normalize_answer(s, lang=l)
+        assert normalize_answer(once, lang=l) == once
 
 
 # ---------------------------------------------------------------------------
@@ -983,3 +1014,148 @@ def test_p3_p4_bpe_trailing_space_alignment_equivalence():
 
     gen_res = evaluate_generative_qa(model, bpe, probes, max_new_tokens=4)
     assert len(gen_res["predictions"]) == 2
+
+
+# ---------------------------------------------------------------------------
+# P7 (Step 7): inspect_routing topic distribution & non-mutating expert ablation
+# ---------------------------------------------------------------------------
+
+
+@TEST_SETTINGS
+@given(
+    router_type=st.sampled_from(["dense", "learned", "hash", "random"]),
+    seed=st.integers(0, 100),
+)
+def test_p7_inspect_routing_fact_type_and_expert_ablation(router_type: str, seed: int):
+    from slm.data import encode_qa_pair
+
+    tok = ByteTokenizer()
+    if router_type == "dense":
+        cfg = ModelConfig(
+            n_layers=3, ffn_hidden=32, vocab_size=tok.vocab_size,
+            context_length=32, d_model=16, n_heads=2, head_dim=8,
+        )
+    else:
+        cfg = ModelConfig(
+            n_layers=3, ffn_hidden=32, vocab_size=tok.vocab_size,
+            context_length=32, d_model=16, n_heads=2, head_dim=8,
+            routed_layers=(2,), n_experts=4, top_k=2, expert_hidden=16,
+            router_type=router_type,
+        )
+    torch.manual_seed(seed)
+    model = TransformerLM(cfg)
+    probes = (
+        SyntheticEvalProbe(0, "Kale", "dev_seen", 1, "en", "en", "ingredient_a", "Q: A? ", "velbean"),
+        SyntheticEvalProbe(1, "Kelm", "dev_seen", 4, "id", "id", "temp_c", "T: S? ", "180 C"),
+    )
+    examples = [encode_qa_pair(p.prompt, p.answer, tok, max_length=32) for p in probes]
+
+    r_stats = inspect_routing(model, tok, probes)
+    before_params = [p.detach().clone() for p in model.parameters()]
+    before_gen_states = [
+        block.ffn.router._gen.get_state().clone()
+        for block in model.blocks
+        if hasattr(block.ffn, "router") and hasattr(block.ffn.router, "_gen")
+    ]
+    model.train()
+    ablation = measure_expert_ablation(model, examples, pad_id=tok.pad_id, batch_size=2)
+    ablation_repeat = measure_expert_ablation(model, examples, pad_id=tok.pad_id, batch_size=2)
+    assert model.training is True
+    assert ablation == ablation_repeat
+    for before, after in zip(before_params, model.parameters()):
+        assert torch.equal(before, after)
+    after_gen_states = [
+        block.ffn.router._gen.get_state()
+        for block in model.blocks
+        if hasattr(block.ffn, "router") and hasattr(block.ffn.router, "_gen")
+    ]
+    for before_g, after_g in zip(before_gen_states, after_gen_states):
+        assert torch.equal(before_g, after_g)
+
+    if router_type == "dense":
+        assert r_stats == {}
+        assert ablation == {}
+    else:
+        assert "by_fact_type" in r_stats
+        assert set(r_stats["by_fact_type"]) == {"ingredient_a", "temp_c"}
+        assert "layer_2" in r_stats["by_fact_type"]["ingredient_a"]
+        assert "baseline_lm_loss" in ablation
+        assert "layers" in ablation
+        assert "layer_2" in ablation["layers"]
+        experts = ablation["layers"]["layer_2"]
+        assert len(experts) == 4
+        for e in range(4):
+            entry = experts[str(e)]
+            assert math.isfinite(entry["ablated_lm_loss"])
+            assert entry["delta_lm_loss"] == pytest.approx(
+                entry["ablated_lm_loss"] - ablation["baseline_lm_loss"], rel=1e-9, abs=1e-12
+            )
+
+
+def test_p7_validation_even_on_dense_and_generator_examples():
+    from slm.data import encode_qa_pair
+
+    tok = ByteTokenizer()
+    dense_cfg = ModelConfig(
+        n_layers=3, ffn_hidden=32, vocab_size=tok.vocab_size,
+        context_length=32, d_model=16, n_heads=2, head_dim=8,
+    )
+    routed_cfg = ModelConfig(
+        n_layers=3, ffn_hidden=32, vocab_size=tok.vocab_size,
+        context_length=32, d_model=16, n_heads=2, head_dim=8,
+        routed_layers=(2,), n_experts=3, top_k=2, expert_hidden=16, router_type="learned",
+    )
+    dense = TransformerLM(dense_cfg)
+    routed_m = TransformerLM(routed_cfg)
+    probes = (SyntheticEvalProbe(0, "Kale", "dev_seen", 1, "en", "en", "ingredient_a", "Q: A? ", "velbean"),)
+    ex = encode_qa_pair(probes[0].prompt, probes[0].answer, tok, max_length=32)
+
+    with pytest.raises(ValueError):
+        inspect_routing(dense, tok, [])
+    with pytest.raises(ValueError):
+        inspect_routing(dense, tok, probes, align_trailing_space=1)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        measure_expert_ablation(dense, [], pad_id=tok.pad_id)
+    with pytest.raises(ValueError):
+        measure_expert_ablation(dense, [ex], pad_id=tok.pad_id, batch_size=0)
+
+    # Generator input works cleanly without exhausting between baseline and ablated passes.
+    ab = measure_expert_ablation(routed_m, (x for x in [ex]), pad_id=tok.pad_id, batch_size=1)
+    assert len(ab["layers"]["layer_2"]) == 3
+
+
+def test_p7_random_router_ablation_restores_state_on_exception(monkeypatch):
+    """Review A2: RandomRouter._gen and expert weights restore even if evaluation raises."""
+    import slm.eval as eval_mod
+    from slm.data import encode_qa_pair
+
+    tok = ByteTokenizer()
+    cfg = ModelConfig(
+        n_layers=3, ffn_hidden=32, vocab_size=tok.vocab_size,
+        context_length=32, d_model=16, n_heads=2, head_dim=8,
+        routed_layers=(2,), n_experts=3, top_k=2, expert_hidden=16,
+        router_type="random",
+    )
+    torch.manual_seed(0)
+    model = TransformerLM(cfg, router_seed=11)
+    ex = encode_qa_pair("Q: A? ", "velbean", tok, max_length=32)
+    before_gen = model.blocks[2].ffn.router._gen.get_state().clone()
+    before_w = model.blocks[2].ffn.w_down.data.clone()
+
+    calls = {"n": 0}
+    orig_eval = eval_mod.evaluate_lm_loss
+
+    def boom(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise RuntimeError("injected failure")
+        return orig_eval(*args, **kwargs)
+
+    monkeypatch.setattr(eval_mod, "evaluate_lm_loss", boom)
+    model.train()
+    with pytest.raises(RuntimeError, match="injected failure"):
+        measure_expert_ablation(model, [ex], pad_id=tok.pad_id, batch_size=1)
+
+    assert model.training is True
+    assert torch.equal(model.blocks[2].ffn.router._gen.get_state(), before_gen)
+    assert torch.equal(model.blocks[2].ffn.w_down.data, before_w)

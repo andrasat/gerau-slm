@@ -83,8 +83,10 @@ from slm.rag import (  # noqa: E402
     build_mixed_context_sft,
     build_rag_prompt,
     chunk_documents,
+    contains_normalized_answer,
     evaluate_retrieval,
     evidence_faithfulness,
+    render_rag_prompt,
 )
 from slm.tokenizer import ByteBPETokenizer  # noqa: E402
 from slm.train import (  # noqa: E402
@@ -601,8 +603,12 @@ def _choose_gold_position(
     matching = [
         pos
         for pos in gold_positions
-        if answer_norm
-        and answer_norm in _normalize_for_match(index.chunks[pos].text, lang)
+        if contains_normalized_answer(
+            _normalize_for_match(
+                index.chunks[pos].text, index.chunks[pos].lang
+            ),
+            answer_norm,
+        )
     ]
     pool = matching if matching else gold_positions
     return min(
@@ -671,14 +677,16 @@ def _build_prompt_sets(
 
         for name in controls:
             contexts = split_contexts[name]
-            prompt = build_rag_prompt(probe.prompt, contexts, tokenizer)
+            prompt, rendered_contexts = render_rag_prompt(
+                probe.prompt, contexts, tokenizer
+            )
             n_tokens = len(tokenizer.encode(prompt))
             if n_tokens > MAX_PROMPT_TOKENS:
                 raise RuntimeError(
                     f"{stage}/{split}/{name}: RAG prompt has {n_tokens} tokens "
                     f"(limit {MAX_PROMPT_TOKENS})"
                 )
-            contexts_map[name].append(contexts)
+            contexts_map[name].append(rendered_contexts)
             prompts_map[name].append(prompt)
             max_by[name] = max(max_by[name], n_tokens)
 

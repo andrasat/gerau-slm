@@ -36,9 +36,11 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import platform
 import random
 import sys
+import tempfile
 import time
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
@@ -360,13 +362,30 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+DATA_PIPELINE_VERSION = "doc_granular_bpe_v4"
+
+
 def _write_json(path: Path, payload: Any) -> None:
+    """Write JSON atomically via temp file + os.replace (review A5)."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
-        encoding="utf-8",
+    text = (
+        json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False)
+        + "\n"
     )
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _read_json(path: Path) -> Any:
@@ -766,6 +785,7 @@ def build_synthetic_stage_data(
         context_length=CONTEXT_LENGTH,
         token_budget=aligned,
         seed=0,
+        require_all_facts=not smoke,
     )
     dev_seen_dish_ids = {
         dish.dish_id for dish in corpus.dishes if dish.split == "dev_seen"
@@ -934,9 +954,17 @@ def _make_train_config(lr: float, steps: int, seed: int) -> TrainConfig:
     )
 
 
-def _new_model(cfg: Any, seed: int) -> TransformerLM:
+def _new_model(
+    cfg: Any,
+    seed: int,
+    *,
+    router_salt: int | None = None,
+    router_seed: int | None = None,
+) -> TransformerLM:
     set_seed(seed)
-    return TransformerLM(cfg)
+    salt = seed if router_salt is None else router_salt
+    rseed = seed if router_seed is None else router_seed
+    return TransformerLM(cfg, router_salt=salt, router_seed=rseed)
 
 
 def _initial_loss(
@@ -2034,7 +2062,7 @@ def run_stage(
 
     static_signature = {
         "stage": stage,
-        "data_pipeline_version": "interleaved_bpe_v3",
+        "data_pipeline_version": DATA_PIPELINE_VERSION,
         "pretrain_steps": pretrain_steps,
         "tune_steps": tune_steps,
         "sft_epochs": eff.sft_epochs,

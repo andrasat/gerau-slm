@@ -410,6 +410,8 @@ def test_p5_checkpoint_and_logging_roundtrip(seed: int, n_layers: int):
         assert meta["step"] == 4
         assert meta["extra"] == {"tag": "test", "seed": seed}
         assert meta["model_config"] == asdict(mcfg)
+        assert meta["router_salt"] == 0
+        assert meta["router_seed"] == 0
         assert loaded_model.lm_head.weight is loaded_model.tok_emb.weight
 
         model.eval()
@@ -429,6 +431,42 @@ def test_p5_checkpoint_and_logging_roundtrip(seed: int, n_layers: int):
         manifest = json.loads(manifest_path.read_text())
         assert manifest["checkpoint_sha256"] == sha
         assert manifest["eval_summary"] == {"acc": 1.0}
+
+
+def test_p5_checkpoint_preserves_router_salt_and_seed():
+    """Review D1: hash/random router salt and seed survive checkpoint round-trip."""
+    tok = ByteTokenizer()
+    tcfg = TrainConfig(lr=1e-3, max_steps=2, warmup_steps=1, batch_size=2, seed=0)
+    x_step = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        for router_type in ("hash", "random"):
+            mcfg = ModelConfig(
+                n_layers=3,
+                ffn_hidden=32,
+                vocab_size=tok.vocab_size,
+                context_length=16,
+                d_model=16,
+                n_heads=2,
+                head_dim=8,
+                routed_layers=(2,),
+                n_experts=4,
+                top_k=2,
+                expert_hidden=16,
+                router_type=router_type,
+            )
+            set_seed(0)
+            model = TransformerLM(mcfg, router_salt=17, router_seed=29)
+            ckpt_path = Path(tmpdir) / f"{router_type}.pt"
+            save_checkpoint(ckpt_path, model, None, tcfg, step=2)
+            loaded, meta = load_model_from_checkpoint(ckpt_path)
+            assert meta["router_salt"] == 17
+            assert meta["router_seed"] == 29
+            assert loaded.router_salt == 17
+            assert loaded.router_seed == 29
+            model.eval()
+            loaded.eval()
+            with torch.no_grad():
+                assert torch.equal(model(x_step), loaded(x_step))
 
 
 # ---------------------------------------------------------------------------

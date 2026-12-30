@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  native-gcc:
+    name: C core (Ubuntu gcc + ASan/UBSan)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compiler version
+        run: gcc --version
+      - name: Build and run C tests with gcc
+        run: |
+          make -C native clean
+          make -C native all CC=gcc
+
+  python-tests:
+    name: Python 3.12 suite (Ubuntu gcc)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+      - name: Create Python 3.12 venv and install dependencies
+        run: |
+          uv venv --python 3.12
+          uv pip install -e ".[dev]"
+      - name: Build native C core with gcc
+        run: |
+          make -C native clean
+          make -C native all CC=gcc
+      - name: Run pytest suite
+        run: .venv/bin/python -m pytest -q

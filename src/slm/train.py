@@ -9,10 +9,12 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import platform
 import random
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, replace
@@ -392,6 +394,24 @@ def evaluate_lm_loss(
     return total_loss / total_valid_tokens
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Write UTF-8 text atomically via a same-directory temporary file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def save_checkpoint(
     path: Path,
     model: TransformerLM,
@@ -400,20 +420,39 @@ def save_checkpoint(
     step: int,
     extra: dict[str, Any] | None = None,
 ) -> str:
-    """Write a checkpoint and return the lowercase hex SHA-256 of the file."""
+    """Write a checkpoint atomically and return the lowercase hex SHA-256."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     step = _require_int("step", step, lo=0)
+    router_salt = _require_int(
+        "router_salt", getattr(model, "router_salt", 0)
+    )
+    router_seed = _require_int(
+        "router_seed", getattr(model, "router_seed", 0)
+    )
     payload = {
         "model_config": asdict(model.config),
         "train_config": asdict(train_cfg),
         "model_state": model.state_dict(),
         "optimizer_state": optimizer.state_dict() if optimizer is not None else None,
         "step": step,
+        "router_salt": router_salt,
+        "router_seed": router_seed,
         "extra": extra if extra is not None else {},
     }
-    torch.save(payload, path)
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+    )
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        torch.save(payload, tmp_path)
+        digest = hashlib.sha256(tmp_path.read_bytes()).hexdigest()
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return digest
 
 
 def load_model_from_checkpoint(
@@ -423,13 +462,34 @@ def load_model_from_checkpoint(
 ) -> tuple[TransformerLM, dict[str, Any]]:
     """Restore a ``TransformerLM`` and metadata dict from a checkpoint file."""
     ckpt = torch.load(Path(path), map_location=device, weights_only=True)
-    model = TransformerLM(ModelConfig(**ckpt["model_config"])).to(device)
+    extra = ckpt.get("extra", {})
+    router_salt = _require_int(
+        "router_salt",
+        ckpt.get(
+            "router_salt",
+            extra.get("router_salt", 0) if isinstance(extra, dict) else 0,
+        ),
+    )
+    router_seed = _require_int(
+        "router_seed",
+        ckpt.get(
+            "router_seed",
+            extra.get("router_seed", 0) if isinstance(extra, dict) else 0,
+        ),
+    )
+    model = TransformerLM(
+        ModelConfig(**ckpt["model_config"]),
+        router_salt=router_salt,
+        router_seed=router_seed,
+    ).to(device)
     model.load_state_dict(ckpt["model_state"])
     meta = {
         "model_config": ckpt["model_config"],
         "train_config": ckpt["train_config"],
         "step": ckpt["step"],
-        "extra": ckpt["extra"],
+        "router_salt": router_salt,
+        "router_seed": router_seed,
+        "extra": extra,
     }
     return model, meta
 
@@ -479,4 +539,4 @@ def write_run_manifest(
         "checkpoint_sha256": checkpoint_sha256,
         "eval_summary": eval_summary,
     }
-    path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    _atomic_write_text(path, json.dumps(manifest, indent=2) + "\n")

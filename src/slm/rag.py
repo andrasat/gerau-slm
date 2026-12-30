@@ -43,6 +43,8 @@ __all__ = [
     "chunk_documents",
     "BM25Index",
     "build_rag_prompt",
+    "render_rag_prompt",
+    "contains_normalized_answer",
     "build_mixed_context_sft",
     "evaluate_retrieval",
     "evidence_faithfulness",
@@ -105,6 +107,20 @@ def _require_finite_float(name: str, value: object) -> float:
 
 def _normalize_for_match(text: str, lang: str) -> str:
     return normalize_answer(normalize_quantity_text(text, lang=lang), lang=lang)
+
+
+def contains_normalized_answer(haystack_norm: str, needle_norm: str) -> bool:
+    """Boundary- and decimal-safe match of ``needle_norm`` in ``haystack_norm``.
+
+    Prevents substring false positives such as ``"1 g"`` matching ``"21 g"``
+    or ``"1"`` matching ``"1.5 sdt"`` (review B7).
+    """
+    if not needle_norm or not haystack_norm:
+        return False
+    pattern = re.compile(
+        rf"(?<![a-z0-9])(?<!\d\.){re.escape(needle_norm)}(?![a-z0-9])(?!\.\d)"
+    )
+    return pattern.search(haystack_norm) is not None
 
 
 def bm25_tokenize(text: str, *, lang: str = "en") -> list[str]:
@@ -355,6 +371,9 @@ class BM25Index:
             )
             for term, plist in postings_lists.items()
         }
+        self._positions_by_chunk_id: tuple[int, ...] = tuple(
+            sorted(range(n_chunks), key=lambda idx: items[idx].chunk_id)
+        )
 
     def _scores_for_query(self, query: str, *, lang: str = "en") -> list[float]:
         """Return BM25 scores aligned with ``self.chunks`` (sum over q_terms)."""
@@ -384,19 +403,44 @@ class BM25Index:
         ``chunk_id`` order.
         """
         top_k = _require_int("top_k", top_k, minimum=0)
-        scores = self._scores_for_query(query, lang=lang)
-        order = sorted(
-            range(len(self.chunks)),
+        k = min(top_k, len(self.chunks))
+        if k == 0:
+            return []
+        q_terms = bm25_tokenize(query, lang=lang)
+        scores: dict[int, float] = {}
+        if q_terms and self.avgdl > 0.0:
+            k1 = self.k1
+            b = self.b
+            for term in q_terms:
+                idf = self.idf.get(term)
+                if idf is None:
+                    continue
+                for chunk_idx, tf in self.postings.get(term, ()):
+                    dl = self.doc_lens[chunk_idx]
+                    denom = tf + k1 * (1.0 - b + b * (dl / self.avgdl))
+                    scores[chunk_idx] = scores.get(chunk_idx, 0.0) + (
+                        idf * (tf * (k1 + 1.0) / denom)
+                    )
+        positive = [idx for idx, score in scores.items() if score > 0.0]
+        selected = heapq.nsmallest(
+            k,
+            positive,
             key=lambda idx: (-scores[idx], self.chunks[idx].chunk_id),
         )
-        k = min(top_k, len(self.chunks))
+        if len(selected) < k:
+            chosen = set(selected)
+            for idx in self._positions_by_chunk_id:
+                if idx not in chosen:
+                    selected.append(idx)
+                    if len(selected) == k:
+                        break
         return [
             BM25Result(
                 chunk=self.chunks[idx],
-                score=float(scores[idx]),
+                score=float(scores.get(idx, 0.0)),
                 rank=rank,
             )
-            for rank, idx in enumerate(order[:k], start=1)
+            for rank, idx in enumerate(selected, start=1)
         ]
 
     def serialize_bytes(self) -> bytes:
@@ -445,6 +489,29 @@ class BM25Index:
         }
 
 
+def _decode_utf8_prefix(
+    ids: Sequence[int],
+    tokenizer: Any,
+    max_tokens: int,
+) -> str:
+    """Decode the longest valid UTF-8 prefix of ``ids`` fitting ``max_tokens``.
+
+    Prevents splitting a multibyte UTF-8 character into ``U+FFFD`` (3 bytes),
+    which can otherwise inflate token counts and stall truncation loops
+    (review D8).
+    """
+    if max_tokens <= 0 or not ids:
+        return ""
+    limit = min(len(ids), max_tokens)
+    for end in range(limit, 0, -1):
+        if not _decodes_as_complete_utf8(tokenizer, ids, 0, end):
+            continue
+        piece = tokenizer.decode(ids[:end])
+        if len(tokenizer.encode(piece)) <= max_tokens:
+            return piece
+    return ""
+
+
 def _fit_text_to_tokens(
     text: str,
     tokenizer: Any,
@@ -452,43 +519,93 @@ def _fit_text_to_tokens(
     *,
     preserve_trailing_space: bool = False,
 ) -> str:
-    """Truncate ``text`` to at most ``max_tokens`` encoded tokens."""
+    """Truncate ``text`` cleanly on UTF-8 boundaries to at most ``max_tokens``."""
     ids = tokenizer.encode(text)
     if len(ids) <= max_tokens:
         return text
     if max_tokens <= 0:
         return ""
     if preserve_trailing_space and text.endswith(" ") and max_tokens >= 2:
-        candidate = tokenizer.decode(ids[: max_tokens - 1]) + " "
+        prefix = _decode_utf8_prefix(ids, tokenizer, max_tokens - 1)
+        candidate = prefix + " "
         if len(tokenizer.encode(candidate)) <= max_tokens:
             return candidate
-    return tokenizer.decode(ids[:max_tokens])
+    return _decode_utf8_prefix(ids, tokenizer, max_tokens)
 
 
 def _select_contexts(
     contexts: Sequence[str],
     tokenizer: Any,
     total_cap: int,
+    *,
+    max_item_tokens: int = _MAX_CONTEXT_ITEM_TOKENS,
 ) -> list[str]:
-    """Select and trim contexts to per-item and total token budgets."""
+    """Select and trim contexts to per-item and total token budgets.
+
+    Uses fair-share allocation when ``total_cap`` is tighter than the sum of
+    per-item caps so a shuffled gold chunk later in ``contexts`` is not
+    dropped by tail-only truncation (review D8).
+    """
+    if total_cap <= 0:
+        return []
+    encoded = [
+        (ctx, tokenizer.encode(ctx))
+        for ctx in contexts
+        if ctx
+    ]
+    encoded = [(ctx, ids) for ctx, ids in encoded if ids]
+    if not encoded:
+        return []
+
+    desired = [min(len(ids), max_item_tokens) for _, ids in encoded]
+    if sum(desired) <= total_cap:
+        budgets = desired
+    else:
+        n = len(encoded)
+        if total_cap < n:
+            encoded = encoded[:total_cap]
+            budgets = [1] * len(encoded)
+        else:
+            # Distribute total_cap fairly across all items while respecting
+            # each item's desired length (water-filling).
+            budgets = [0] * n
+            remaining = total_cap
+            active = list(range(n))
+            while remaining > 0 and active:
+                share = max(1, remaining // len(active))
+                next_active: list[int] = []
+                for idx in active:
+                    if remaining <= 0:
+                        break
+                    need = desired[idx] - budgets[idx]
+                    add = min(need, share, remaining)
+                    budgets[idx] += add
+                    remaining -= add
+                    if budgets[idx] < desired[idx]:
+                        next_active.append(idx)
+                active = next_active
+
     selected: list[str] = []
-    remaining = total_cap
-    for ctx in contexts:
-        if remaining <= 0:
+    remaining_cap = total_cap
+    for (ctx, ids), item_cap in zip(encoded, budgets):
+        if remaining_cap <= 0 or item_cap <= 0:
             break
-        ids = tokenizer.encode(ctx)
-        if not ids:
-            continue
-        take = min(len(ids), _MAX_CONTEXT_ITEM_TOKENS, remaining)
-        piece = tokenizer.decode(ids[:take])
-        piece_ids = tokenizer.encode(piece)
-        if len(piece_ids) > take:
-            piece = tokenizer.decode(piece_ids[:take])
-            piece_ids = tokenizer.encode(piece)
+        take = min(item_cap, remaining_cap)
+        piece = (
+            ctx
+            if len(ids) <= take
+            else _decode_utf8_prefix(ids, tokenizer, take)
+        )
         if not piece:
             continue
+        piece_len = len(tokenizer.encode(piece))
+        if piece_len > remaining_cap:
+            piece = _decode_utf8_prefix(ids, tokenizer, remaining_cap)
+            if not piece:
+                continue
+            piece_len = len(tokenizer.encode(piece))
         selected.append(piece)
-        remaining -= len(piece_ids)
+        remaining_cap -= piece_len
     return selected
 
 
@@ -501,17 +618,18 @@ def _assemble_rag_prompt(contexts: Sequence[str], question: str) -> str:
     return f"Question: {question}"
 
 
-def build_rag_prompt(
+def render_rag_prompt(
     question: str,
     contexts: Sequence[str],
     tokenizer: Any,
     *,
     max_context_tokens: int = 144,
+    max_context_item_tokens: int = _MAX_CONTEXT_ITEM_TOKENS,
     max_question_tokens: int = 80,
     max_answer_tokens: int = 32,
     max_total_tokens: int = 256,
-) -> str:
-    """Build a RAG prompt whose encoding fits ``max_total - max_answer`` tokens."""
+) -> tuple[str, tuple[str, ...]]:
+    """Build a RAG prompt and return ``(prompt, rendered_contexts)``."""
     if not isinstance(question, str):
         raise ValueError(f"question must be a str, got {type(question).__name__}")
     if isinstance(contexts, (str, bytes, bytearray)):
@@ -528,6 +646,9 @@ def build_rag_prompt(
 
     max_context_tokens = _require_int(
         "max_context_tokens", max_context_tokens, minimum=0
+    )
+    max_context_item_tokens = _require_int(
+        "max_context_item_tokens", max_context_item_tokens, minimum=1
     )
     max_question_tokens = _require_int(
         "max_question_tokens", max_question_tokens, minimum=1
@@ -555,7 +676,12 @@ def build_rag_prompt(
     )
 
     ctx_cap = max_context_tokens
-    selected = _select_contexts(context_list, tokenizer, ctx_cap)
+    selected = _select_contexts(
+        context_list,
+        tokenizer,
+        ctx_cap,
+        max_item_tokens=max_context_item_tokens,
+    )
     prompt = _assemble_rag_prompt(selected, question)
 
     while len(tokenizer.encode(prompt)) > allowed:
@@ -567,7 +693,12 @@ def build_rag_prompt(
                 new_cap = ctx_cap - 1
             ctx_cap = max(0, new_cap)
             selected = (
-                _select_contexts(context_list, tokenizer, ctx_cap)
+                _select_contexts(
+                    context_list,
+                    tokenizer,
+                    ctx_cap,
+                    max_item_tokens=max_context_item_tokens,
+                )
                 if ctx_cap > 0
                 else []
             )
@@ -576,18 +707,52 @@ def build_rag_prompt(
         q_ids = tokenizer.encode(question)
         if not q_ids:
             prompt_ids = tokenizer.encode(prompt)
-            return tokenizer.decode(prompt_ids[:allowed])
+            return _decode_utf8_prefix(prompt_ids, tokenizer, allowed), ()
         overflow = len(tokenizer.encode(prompt)) - allowed
         new_len = max(0, len(q_ids) - max(1, overflow))
-        if question.endswith(" ") and new_len >= 1:
-            question = tokenizer.decode(q_ids[: new_len - 1]) + " "
-        else:
-            question = tokenizer.decode(q_ids[:new_len])
+        new_question = _fit_text_to_tokens(
+            question,
+            tokenizer,
+            new_len,
+            preserve_trailing_space=question.endswith(" "),
+        )
+        # Shrink guard: guarantee progress even if trailing-space or UTF-8
+        # boundaries kept length unchanged.
+        if len(tokenizer.encode(new_question)) >= len(q_ids):
+            new_question = _decode_utf8_prefix(
+                q_ids, tokenizer, max(0, len(q_ids) - 1)
+            )
+        question = new_question
         prompt = _assemble_rag_prompt([], question)
         if not question and len(tokenizer.encode(prompt)) > allowed:
             prompt_ids = tokenizer.encode(prompt)
-            return tokenizer.decode(prompt_ids[:allowed])
+            return _decode_utf8_prefix(prompt_ids, tokenizer, allowed), ()
 
+    return prompt, tuple(selected)
+
+
+def build_rag_prompt(
+    question: str,
+    contexts: Sequence[str],
+    tokenizer: Any,
+    *,
+    max_context_tokens: int = 144,
+    max_context_item_tokens: int = _MAX_CONTEXT_ITEM_TOKENS,
+    max_question_tokens: int = 80,
+    max_answer_tokens: int = 32,
+    max_total_tokens: int = 256,
+) -> str:
+    """Build a RAG prompt whose encoding fits ``max_total - max_answer`` tokens."""
+    prompt, _rendered = render_rag_prompt(
+        question,
+        contexts,
+        tokenizer,
+        max_context_tokens=max_context_tokens,
+        max_context_item_tokens=max_context_item_tokens,
+        max_question_tokens=max_question_tokens,
+        max_answer_tokens=max_answer_tokens,
+        max_total_tokens=max_total_tokens,
+    )
     return prompt
 
 
@@ -787,9 +952,12 @@ def build_mixed_context_sft(
                     matching = [
                         pos
                         for pos in gold_positions
-                        if answer_norm
-                        and answer_norm
-                        in _normalize_for_match(index.chunks[pos].text, lang)
+                        if contains_normalized_answer(
+                            _normalize_for_match(
+                                index.chunks[pos].text, index.chunks[pos].lang
+                            ),
+                            answer_norm,
+                        )
                     ]
                     pool = matching if matching else gold_positions
                     best_gold = min(
@@ -897,9 +1065,12 @@ def evaluate_retrieval(
                 hits_at_1 += 1
 
         gold_norm = _normalize_for_match(gold_answer, lang)
-        answer_hit = gold_norm and any(
+        answer_hit = bool(gold_norm) and any(
             res.chunk.family_id == gold_family_id
-            and gold_norm in _normalize_for_match(res.chunk.text, lang)
+            and contains_normalized_answer(
+                _normalize_for_match(res.chunk.text, res.chunk.lang),
+                gold_norm,
+            )
             for res in results
         )
         if answer_hit:
@@ -986,16 +1157,10 @@ def evidence_faithfulness(
                 raise ValueError("context entries must be str")
             normalized_contexts.append(_normalize_for_match(ctx, lang))
         predicted_norm = _normalize_for_match(predicted, lang)
-        if predicted_norm:
-            pattern = re.compile(
-                rf"(?<![a-z0-9]){re.escape(predicted_norm)}(?![a-z0-9])"
-            )
-            grounded = any(
-                pattern.search(ctx_norm) is not None
-                for ctx_norm in normalized_contexts
-            )
-        else:
-            grounded = False
+        grounded = any(
+            contains_normalized_answer(ctx_norm, predicted_norm)
+            for ctx_norm in normalized_contexts
+        )
 
         if grounded:
             grounded_predictions += 1

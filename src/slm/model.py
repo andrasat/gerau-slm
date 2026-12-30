@@ -288,8 +288,14 @@ class TransformerLM(nn.Module):
             raise ValueError(
                 f"RoPE requires even head_dim, got {config.head_dim}"
             )
-        self._init_rng_state = torch.random.get_rng_state()
+        if isinstance(router_salt, bool) or not isinstance(router_salt, int):
+            raise ValueError(f"router_salt must be an int, got {router_salt!r}")
+        if isinstance(router_seed, bool) or not isinstance(router_seed, int):
+            raise ValueError(f"router_seed must be an int, got {router_seed!r}")
+        init_rng_state = torch.random.get_rng_state()
         self.config = config
+        self.router_salt = router_salt
+        self.router_seed = router_seed
 
         self.tok_emb = nn.Embedding(config.vocab_size, config.d_model)
         self.blocks = nn.ModuleList(
@@ -309,12 +315,12 @@ class TransformerLM(nn.Module):
         # Tie token embedding and LM head: exact same Parameter object.
         self.lm_head.weight = self.tok_emb.weight
 
-        self._init_weights()
+        self._init_weights(init_rng_state)
 
-    def _init_weights(self) -> None:
+    def _init_weights(self, init_rng_state: torch.Tensor) -> None:
         # Start from the same RNG state for every router type so shared trunk
         # and expert weights match bit-for-bit across routed controls (§1.3).
-        torch.random.set_rng_state(self._init_rng_state)
+        torch.random.set_rng_state(init_rng_state)
         std = 0.02
         residual_std = std / math.sqrt(2 * self.config.n_layers)
         for name, param in self.named_parameters():
@@ -337,9 +343,16 @@ class TransformerLM(nn.Module):
                 nn.init.ones_(param)
             elif param.ndim >= 2:
                 nn.init.normal_(param, mean=0.0, std=std)
-        for name, param in self.named_parameters():
-            if name.endswith("router.gate.weight"):
-                nn.init.normal_(param, mean=0.0, std=std)
+        # Keep post-construction global RNG state independent of router_type
+        # (learned router gate init does not perturb the caller's stream vs
+        # hash/random controls).
+        after_shared_state = torch.random.get_rng_state()
+        try:
+            for name, param in self.named_parameters():
+                if name.endswith("router.gate.weight"):
+                    nn.init.normal_(param, mean=0.0, std=std)
+        finally:
+            torch.random.set_rng_state(after_shared_state)
 
     def _validate_input_ids(self, input_ids: torch.Tensor) -> None:
         if not isinstance(input_ids, torch.Tensor):

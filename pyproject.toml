@@ -11,6 +11,10 @@ dependencies = [
     "torch==2.16.0",
     "numpy==2.5.5",
     "pyarrow==27.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
     "pytest==9.2.0",
     "hypothesis==6.179.0",
     "crosshair-tool==0.0.118",

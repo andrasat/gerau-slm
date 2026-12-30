@@ -22,9 +22,9 @@ The canonical design is [`docs/superpowers/specs/2026-12-20-cooking-slm-design.m
 | 3 — Synthetic bilingual controlled task + fast routing pilot | Done (dev-only) |
 | 4 — License-verified corpus, frozen 3-way splits, 12k byte-BPE tokenizer | Done |
 | 5 — Dense synthetic & natural baselines + frozen eval manifest | Done (dev-only) |
-| 5b — Freestanding C11 dense inference engine, byte-BPE tokenizer, CLI | Done (PyTorch parity verified; dev-only timings) |
+| 5b — Freestanding C11 dense inference engine, byte-BPE tokenizer, CLI | Done (L2/L1 PyTorch parity checks passed; dev-only timings) |
 | 6 — Fair BM25 RAG baseline & faithfulness evaluation | Done (dev-only) |
-| 7 — Full routed vs dense vs BM25 RAG grid (synthetic + natural) | Next |
+| 7 — Full routed vs dense vs BM25 RAG grid (synthetic + natural) | In progress (dev-only synthetic; review fixes queued) |
 | 8 — Routed + int8 + Android/WASM/embedded C core + final Ryzen benchmark | Not started |
 
 Source licenses and hashes are recorded in [`configs/data_registry.json`](configs/data_registry.json) and [`docs/datasets.md`](docs/datasets.md) (raw/processed `data/` stays local and gitignored). **All timings recorded so far are dev-machine only** (Apple M4 Pro); authoritative speed, latency, and quantization numbers must come from the Ryzen 5 3600 target machine.
@@ -54,6 +54,7 @@ scripts/          runnable experiments and utilities
   step5_dense_eval.py   Step 5 dense synthetic + natural baselines
   export_dense_c.py     Step 5b PyTorch -> SLM1/SLMT export and C parity check
   step6_bm25_rag.py     Step 6 BM25 RAG baseline evaluation
+  step7_grid.py         Step 7 full 6-variant grid (dense vs routed vs BM25 RAG)
 native/           freestanding C11 inference core (the primary fast & on-device path)
   core/           OS-free kernels (`slm_kernels`), dense model (`slm_model`), byte-BPE (`slm_bpe`)
   platforms/cli/  pthread microbenchmark CLI (`bench_kernels`) and inference CLI (`slm_cli`)
@@ -72,10 +73,10 @@ Requires Python 3.12 (the target machine and `.python-version` both pin 3.12).
 
 ```bash
 uv venv --python 3.12
-uv pip install -e .
+uv pip install -e ".[dev]"
 ```
 
-Dependencies (pinned in `pyproject.toml`): `torch`, `numpy`, `pyarrow`, `pytest`, `hypothesis`, `crosshair-tool`, and `hypothesis-crosshair`. The C core needs only a C11 compiler and `make`.
+Runtime dependencies (pinned in `pyproject.toml`): `torch`, `numpy`, `pyarrow`. Dev/verification extras (`[dev]`): `pytest`, `hypothesis`, `crosshair-tool`, and `hypothesis-crosshair`. The C core needs only a C11 compiler and `make`.
 
 ## Quickstart
 
@@ -119,6 +120,7 @@ The project is spec-first: each module gets a written spec before implementation
 - [`docs/superpowers/plans/2026-12-27-cooking-slm-implementation-plan.md`](docs/superpowers/plans/2026-12-27-cooking-slm-implementation-plan.md) — approved implementation plan and decision record
 - [`docs/datasets.md`](docs/datasets.md) & [`docs/weight_format.md`](docs/weight_format.md) — corpus provenance and `SLM1`/`SLMT` binary specs
 - [`docs/experiments/`](docs/experiments/) — per-step verification and experiment records
+- [`docs/reviews/2026-12-29-full-repo-review.md`](docs/reviews/2026-12-29-full-repo-review.md) — full repository review and ordered fix plan
 - [`docs/2026-12-19-brainstorm-notes.md`](docs/2026-12-19-brainstorm-notes.md) — background notes
 - [`docs/OPENCODE_SWARM.md`](docs/OPENCODE_SWARM.md) — agent/model setup used to run the project
 - [`AGENTS.md`](AGENTS.md) — working agreements

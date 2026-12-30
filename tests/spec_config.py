@@ -4,15 +4,18 @@ Verification levels per plan §1.7. Properties:
 P1 (L3, exhaustive over the finite approved set): count_params returns exactly
     the approved numbers for dense_small(), dense_large(), routed(t) for all
     three router types t: dense_small non_embedding=4,721,920 total=7,793,920;
-    dense_large non_embedding=7,869,696 total=10,941,696; routed stored
-    non_embedding=7,872,768 total=10,944,768 active_non_embedding=4,727,040;
-    embedding=3,072,000 for all; router_params(routed)=5,120.
+    dense_large non_embedding=7,869,696 total=10,941,696; routed("learned")
+    stored non_embedding=7,872,768 total=10,944,768 active_non_embedding=4,727,040,
+    router_params=5,120; routed("hash"/"random") stored non_embedding=7,867,648
+    total=10,939,648 active_non_embedding=4,721,920, router_params=0;
+    embedding=3,072,000 for all.
 P2 (L2): For every valid ModelConfig, count_params agrees with an INDEPENDENT
     closed form (write it fresh in the test, do not call count_params):
       r = number of routed layers
+      rp = d*n_experts if router_type == "learned" else 0
       non_embedding = n_layers*(4*d^2 + 2*d) + d
                       + (n_layers - r)*2*d*ffn_hidden
-                      + r*(d*n_experts + n_experts*2*d*expert_hidden)
+                      + r*(rp + n_experts*2*d*expert_hidden)
       active = non_embedding - r*(n_experts - top_k)*2*d*expert_hidden
       total = non_embedding + vocab_size*d
       embedding = vocab_size*d
@@ -74,7 +77,7 @@ def valid_configs(draw, *, min_layers=1, dense_only=False):
     factor_pairs = [
         (n_heads, d_model // n_heads)
         for n_heads in range(1, d_model + 1)
-        if d_model % n_heads == 0
+        if d_model % n_heads == 0 and (d_model // n_heads) % 2 == 0
     ]
     n_heads, head_dim = draw(st.sampled_from(factor_pairs))
     n_layers = draw(st.integers(min_value=min_layers, max_value=8))
@@ -153,6 +156,13 @@ INVALID_KINDS = (
     "vocab_above_bound",
     "n_experts_above_bound",
     "expert_hidden_above_bound",
+    # Amended P5 (2026-12-30, review D4): even head_dim, empty str/bytes routed_layers, negative dense routing fields.
+    "odd_head_dim",
+    "empty_str_routed_layers",
+    "bytes_routed_layers",
+    "negative_n_experts_dense",
+    "negative_top_k_dense",
+    "negative_expert_hidden_dense",
 )
 _MIN_LAYERS = {
     "routed_layer_early": 2,
@@ -303,6 +313,23 @@ def invalid_configs(draw, kind=None):
         kwargs["n_experts"] = draw(st.integers(min_value=2, max_value=8))
         kwargs["top_k"] = draw(st.integers(min_value=2, max_value=kwargs["n_experts"]))
         kwargs["expert_hidden"] = draw(st.integers(min_value=65537, max_value=70000))
+    elif chosen == "odd_head_dim":
+        kwargs["n_heads"] = 2
+        kwargs["head_dim"] = 3
+        kwargs["d_model"] = 6
+    elif chosen == "empty_str_routed_layers":
+        kwargs["routed_layers"] = ""
+    elif chosen == "bytes_routed_layers":
+        kwargs["routed_layers"] = b"\x02\x03"
+    elif chosen == "negative_n_experts_dense":
+        kwargs["routed_layers"] = ()
+        kwargs["n_experts"] = -1
+    elif chosen == "negative_top_k_dense":
+        kwargs["routed_layers"] = ()
+        kwargs["top_k"] = -1
+    elif chosen == "negative_expert_hidden_dense":
+        kwargs["routed_layers"] = ()
+        kwargs["expert_hidden"] = -1
     else:  # pragma: no cover - guard against a forgotten corruption class
         raise AssertionError(f"unhandled kind {chosen}")
 
@@ -314,11 +341,12 @@ def _independent_counts(cfg):
     d = cfg.d_model
     n = cfg.n_layers
     r = len(cfg.routed_layers)
+    rp = d * cfg.n_experts if cfg.router_type == "learned" else 0
     non_embedding = (
         n * (4 * d**2 + 2 * d)
         + d
         + (n - r) * 2 * d * cfg.ffn_hidden
-        + r * (d * cfg.n_experts + cfg.n_experts * 2 * d * cfg.expert_hidden)
+        + r * (rp + cfg.n_experts * 2 * d * cfg.expert_hidden)
     )
     active = (
         non_embedding
@@ -335,11 +363,11 @@ def _independent_counts(cfg):
 
 APPROVED_CASES = [
     # (id, factory, non_embedding, total, active_non_embedding or None, router_params or None)
-    ("dense_small", dense_small, 4_721_920, 7_793_920, None, None),
-    ("dense_large", dense_large, 7_869_696, 10_941_696, None, None),
+    ("dense_small", dense_small, 4_721_920, 7_793_920, None, 0),
+    ("dense_large", dense_large, 7_869_696, 10_941_696, None, 0),
     ("routed_learned", lambda: routed("learned"), 7_872_768, 10_944_768, 4_727_040, 5_120),
-    ("routed_hash", lambda: routed("hash"), 7_872_768, 10_944_768, 4_727_040, 5_120),
-    ("routed_random", lambda: routed("random"), 7_872_768, 10_944_768, 4_727_040, 5_120),
+    ("routed_hash", lambda: routed("hash"), 7_867_648, 10_939_648, 4_721_920, 0),
+    ("routed_random", lambda: routed("random"), 7_867_648, 10_939_648, 4_721_920, 0),
 ]
 
 
@@ -413,7 +441,12 @@ def test_p5_invalid_config_rejected(kind, data):
 @TEST_SETTINGS
 @given(valid_configs())
 def test_p6_router_and_embedding_counts(cfg):
-    assert router_params(cfg) == len(cfg.routed_layers) * cfg.d_model * cfg.n_experts
+    expected_router = (
+        len(cfg.routed_layers) * cfg.d_model * cfg.n_experts
+        if cfg.routed_layers and cfg.router_type == "learned"
+        else 0
+    )
+    assert router_params(cfg) == expected_router
     assert count_params(cfg).embedding == cfg.vocab_size * cfg.d_model
 
 
@@ -435,7 +468,7 @@ def test_p6_router_and_embedding_counts(cfg):
 def test_p7_router_embedding_identities_symbolic(d_model, n_layers, n_routed, n_experts):
     n_heads = 1
     for h in (8, 4, 2):
-        if d_model % h == 0:
+        if d_model % h == 0 and (d_model // h) % 2 == 0:
             n_heads = h
             break
     n_layers = max(n_layers, 2 + n_routed)

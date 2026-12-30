@@ -563,7 +563,7 @@ def test_p8_multi_seed_determinism_and_independence(seed: int):
 @TEST_SETTINGS
 @given(
     streams=st.lists(
-        st.lists(st.integers(min_value=0, max_value=255), min_size=1, max_size=40),
+        st.lists(st.integers(min_value=0, max_value=258), min_size=1, max_size=40),
         min_size=1,
         max_size=12,
     ),
@@ -571,28 +571,60 @@ def test_p8_multi_seed_determinism_and_independence(seed: int):
 )
 def test_p9_pack_sequences_property(streams, ctx: int):
     packed = pack_sequences(streams, context_length=ctx, eos_id=258)
-    for ex in packed:
+    expected_flat: list[int] = []
+    for s in streams:
+        expected_flat.extend(s)
+        if s[-1] != 258:
+            expected_flat.append(258)
+    expected_chunks = max(0, (len(expected_flat) - 1) // ctx)
+    assert len(packed) == expected_chunks
+    for idx, ex in enumerate(packed):
         assert len(ex.input_ids) == ctx
         assert len(ex.target_ids) == ctx
         assert all(t != -100 for t in ex.target_ids)
-    total_with_eos = sum(len(s) + (0 if s[-1] == 258 else 1) for s in streams)
-    expected_chunks = max(0, (total_with_eos - 1) // ctx)
-    assert len(packed) == expected_chunks
+        start = idx * ctx
+        assert ex.input_ids == tuple(expected_flat[start : start + ctx])
+        assert ex.target_ids == tuple(expected_flat[start + 1 : start + ctx + 1])
 
 
 def test_p9_exact_4m_token_accounting():
     tok = ByteTokenizer()
     corpus = generate_synthetic_corpus(seed=0)
     packed, stats = build_pretrain_dataset(
-        corpus, tok, context_length=256, token_budget=4_000_000, seed=0
+        corpus,
+        tok,
+        context_length=256,
+        token_budget=4_000_000,
+        seed=0,
     )
     assert len(packed) == 15_625
     assert sum(len(ex.input_ids) for ex in packed) == 4_000_000
     assert sum(len(ex.target_ids) for ex in packed) == 4_000_000
     assert stats["total_tokens"] == 4_000_000
+    assert stats["packing_mode"] == "document_granular"
+    assert stats["straddled_fact_docs"] == 0
+    assert stats["pretrain_docs_used"] + stats["fact_docs_dropped"] == len(corpus.pretrain_docs)
     assert stats["fact_bearing_tokens"] > 0
     assert stats["filler_tokens"] > 0
     assert stats["fact_bearing_tokens"] + stats["filler_tokens"] == 4_000_000
+
+    # Every placed fact-bearing document must appear whole inside a single 257-token
+    # window (zero cross-window straddling, Decision D2 / review D5).
+    eos_id = tok.eos_id
+    all_fact_doc_set = {
+        tuple(tok.encode(text, add_eos=True)) for _, _, text in corpus.pretrain_docs
+    }
+    whole_fact_hits = 0
+    for ex in packed:
+        window = ex.input_ids + (ex.target_ids[-1],)
+        seg: list[int] = []
+        for token_id in window:
+            seg.append(token_id)
+            if token_id == eos_id:
+                if tuple(seg) in all_fact_doc_set:
+                    whole_fact_hits += 1
+                seg = []
+    assert whole_fact_hits == stats["pretrain_docs_used"]
 
     # Fact-bearing documents must be interleaved throughout the stream (not front-loaded
     # before a pure-filler tail). Check both first and second halves of packed sequences.
@@ -603,3 +635,56 @@ def test_p9_exact_4m_token_accounting():
     assert "fictional dish" in sample_first or "hidangan fiktif" in sample_first or "Resep " in sample_first
     assert "fictional dish" in sample_second or "hidangan fiktif" in sample_second or "Resep " in sample_second
     assert "fictional dish" in tail_sample or "hidangan fiktif" in tail_sample or "Resep " in tail_sample
+
+    # Tiny budget with require_all_facts=True must raise instead of silently dropping facts.
+    with pytest.raises(ValueError, match="cannot fit all"):
+        build_pretrain_dataset(
+            corpus,
+            tok,
+            context_length=256,
+            token_budget=1024,
+            seed=0,
+            require_all_facts=True,
+        )
+
+
+def test_p9_bpe_document_granular_all_facts_included():
+    """With a BPE tokenizer, all 16,792 synthetic fact docs fit whole inside 4M tokens."""
+    from slm.tokenizer import ByteBPETokenizer
+
+    corpus = generate_synthetic_corpus(seed=0)
+    bpe = ByteBPETokenizer.train(
+        [text for _, _, text in corpus.pretrain_docs[:400]]
+        + [text for _, text in corpus.filler_docs[:100]],
+        vocab_size=600,
+    )
+    packed, stats = build_pretrain_dataset(
+        corpus,
+        bpe,
+        context_length=256,
+        token_budget=4_000_000,
+        seed=0,
+        require_all_facts=True,
+    )
+    assert len(packed) == 15_625
+    assert stats["all_fact_docs_included"] is True
+    assert stats["fact_docs_dropped"] == 0
+    assert stats["pretrain_docs_used"] == len(corpus.pretrain_docs)
+    assert stats["straddled_fact_docs"] == 0
+    assert stats["fact_bearing_tokens"] + stats["filler_tokens"] == 4_000_000
+
+    eos_id = bpe.eos_id
+    window_docs: Counter[tuple[int, ...]] = Counter()
+    for ex in packed:
+        window = ex.input_ids + (ex.target_ids[-1],)
+        seg: list[int] = []
+        for token_id in window:
+            seg.append(token_id)
+            if token_id == eos_id:
+                window_docs[tuple(seg)] += 1
+                seg = []
+    expected_fact_docs = Counter(
+        tuple(bpe.encode(text, add_eos=True)) for _, _, text in corpus.pretrain_docs
+    )
+    for doc_ids, expected_count in expected_fact_docs.items():
+        assert window_docs[doc_ids] >= expected_count

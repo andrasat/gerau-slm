@@ -527,27 +527,29 @@ def run_lr_probe(
 def _param_report(
     cfg: ModelConfig, model: TransformerLM, variant_name: str
 ) -> dict[str, int]:
-    """Report parameter counts, subtracting router weights absent from hash/random."""
+    """Report parameter counts (router-type-aware via slm.config)."""
     params = count_params(cfg)
-    r_params = router_params(cfg) if cfg.routed_layers else 0
-    zero_router_weights = bool(cfg.routed_layers) and cfg.router_type != "learned"
-    router_adjustment = r_params if zero_router_weights else 0
-    reported_non_embedding = params.non_embedding - router_adjustment
+    r_params = router_params(cfg)
     actual_non_emb = (
         sum(p.numel() for p in model.parameters()) - model.tok_emb.weight.numel()
     )
-    if actual_non_emb != reported_non_embedding:
+    if actual_non_emb != params.non_embedding:
         raise RuntimeError(
             f"{variant_name}: actual non-embedding params {actual_non_emb} != "
-            f"reported non_embedding {reported_non_embedding}"
+            f"reported non_embedding {params.non_embedding}"
         )
+    learned_router_total = (
+        len(cfg.routed_layers) * cfg.d_model * cfg.n_experts
+        if cfg.routed_layers
+        else 0
+    )
     return {
-        "non_embedding": reported_non_embedding,
-        "active_non_embedding": params.active_non_embedding - router_adjustment,
+        "non_embedding": params.non_embedding,
+        "active_non_embedding": params.active_non_embedding,
         "embedding": params.embedding,
-        "total": params.total - router_adjustment,
-        "router_params": r_params if cfg.router_type == "learned" else 0,
-        "non_embedding_delta_vs_learned": -r_params if zero_router_weights else 0,
+        "total": params.total,
+        "router_params": r_params,
+        "non_embedding_delta_vs_learned": r_params - learned_router_total,
     }
 
 
