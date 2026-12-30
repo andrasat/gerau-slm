@@ -534,15 +534,8 @@ def _build_seen_only_docs(
     if bundle is None:
         raise RuntimeError("natural stage requires the natural bundle")
     splits = bundle.splits
-    all_docs = [doc for split in NATURAL_SPLITS for doc in splits[split]]
-    deduped, family_map = deduplicate_and_group_families(
-        all_docs, jaccard_threshold=step5.JACCARD_THRESHOLD
-    )
-    if len(deduped) != len(all_docs):
-        raise RuntimeError(
-            "frozen split files contain duplicate texts; cannot reconstruct "
-            "natural families"
-        )
+    family_map = bundle.family_map
+    permitted = step5._load_permitted_uses()
     unseen_doc_ids = {
         doc.doc_id
         for split in ("dev_unseen", "test_unseen")
@@ -551,10 +544,14 @@ def _build_seen_only_docs(
     unseen_family_ids = {family_map[doc_id] for doc_id in unseen_doc_ids}
     docs = []
     excluded = 0
+    excluded_by_permitted_uses = 0
     for split in ALLOWED_INDEX_SPLITS:
         for doc in splits[split]:
             if doc.doc_id in unseen_doc_ids:
                 excluded += 1
+                continue
+            if permitted and "rag_seen_only" not in permitted.get(doc.source, set()):
+                excluded_by_permitted_uses += 1
                 continue
             docs.append(
                 {
@@ -569,6 +566,7 @@ def _build_seen_only_docs(
         "kind": "natural",
         "family_count": bundle.family_count,
         "templates_sha256": bundle.templates_sha256,
+        "excluded_by_permitted_uses": excluded_by_permitted_uses,
         "doc_counts_by_split": {
             split: len(splits[split]) for split in NATURAL_SPLITS
         },

@@ -10,6 +10,7 @@ import hashlib
 import json
 import math
 import re
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -28,6 +29,7 @@ __all__ = [
     "build_frozen_eval_manifest",
     "bytes_per_stored_fact",
     "chance_floor",
+    "compute_prior_adjusted_metrics",
     "cross_lingual_matrix",
     "evaluate_cloze",
     "evaluate_generative_qa",
@@ -35,6 +37,7 @@ __all__ = [
     "measure_expert_ablation",
     "normalize_answer",
     "paired_bootstrap_ci",
+    "screen_answer_plausibility",
     "summarize_across_seeds",
 ]
 
@@ -599,6 +602,7 @@ def inspect_routing(
     }
     by_lang: dict[str, dict[int, list[torch.Tensor]]] = {}
     by_fact_type: dict[str, dict[int, list[torch.Tensor]]] = {}
+    by_lang_fact: dict[str, dict[int, list[torch.Tensor]]] = {}
     captured: dict[int, torch.Tensor] = {}
 
     def make_hook(layer_idx: int):
@@ -636,11 +640,17 @@ def inspect_routing(
                     probe.fact_type,
                     {layer_idx: [] for layer_idx, _ in routed_layers},
                 )
+                lf_key = f"{probe.eval_lang}:{probe.fact_type}"
+                lf_lists = by_lang_fact.setdefault(
+                    lf_key,
+                    {layer_idx: [] for layer_idx, _ in routed_layers},
+                )
                 for layer_idx, _ in routed_layers:
                     indices = captured[layer_idx]
                     overall[layer_idx].append(indices)
                     lang_lists[layer_idx].append(indices)
                     fact_lists[layer_idx].append(indices)
+                    lf_lists[layer_idx].append(indices)
     finally:
         for handle in handles:
             handle.remove()
@@ -667,6 +677,10 @@ def inspect_routing(
         "by_fact_type": {
             fact_type: layer_stats(by_fact_type[fact_type])
             for fact_type in sorted(by_fact_type)
+        },
+        "by_lang_and_fact_type": {
+            lf_key: layer_stats(by_lang_fact[lf_key])
+            for lf_key in sorted(by_lang_fact)
         },
     }
 
@@ -1114,3 +1128,228 @@ def build_frozen_eval_manifest(
     manifest = dict(payload)
     manifest["manifest_sha256"] = _sha256_canonical(payload)
     return manifest
+
+
+# ---------------------------------------------------------------------------
+# SPEC-NAT-GOLD-1: prior-adjusted natural metrics & deterministic plausibility
+# ---------------------------------------------------------------------------
+
+_PLAUSIBILITY_QTY_RE = re.compile(
+    r"(?<![a-z0-9.])(-?\d+(?:\.\d+)?)\s*"
+    r"(c|f|sdt|sdm|tsp|tbsp|cup|kg|l|lb|oz|g|ml|minutes|menit|hours|jam)\b",
+    re.IGNORECASE,
+)
+_PLAUSIBILITY_LIMITS: dict[str, tuple[float, float]] = {
+    "c": (50.0, 320.0),
+    "f": (120.0, 620.0),
+    "sdt": (1e-6, 50.0),
+    "sdm": (1e-6, 50.0),
+    "tsp": (1e-6, 50.0),
+    "tbsp": (1e-6, 50.0),
+    "cup": (1e-6, 50.0),
+    "kg": (1e-6, 50.0),
+    "l": (1e-6, 50.0),
+    "lb": (1e-6, 50.0),
+    "oz": (1e-6, 500.0),
+    "g": (1e-6, 20000.0),
+    "ml": (1e-6, 20000.0),
+    "minutes": (1e-6, 1440.0),
+    "menit": (1e-6, 1440.0),
+    "hours": (1e-6, 24.0),
+    "jam": (1e-6, 24.0),
+}
+
+
+def compute_prior_adjusted_metrics(
+    predictions: Sequence[Mapping[str, Any]],
+    *,
+    reference_predictions: Sequence[Mapping[str, Any]] | None = None,
+    top_k_frequent: int = 20,
+    min_macro_slice_n: int = 20,
+) -> dict[str, Any]:
+    """Compute SPEC-NAT-GOLD-1 prior-adjusted, long-tail, and macro metrics.
+
+    Prevents majority-class guessing (e.g. predicting ``1 cup`` on 40%+ of EN
+    ingredient probes) from masking genuine recall.
+    """
+    if isinstance(predictions, (str, bytes, bytearray)):
+        raise ValueError("predictions must be a sequence of mappings")
+    pred_list = list(predictions)
+    top_k_frequent = _require_int("top_k_frequent", top_k_frequent, minimum=1)
+    min_macro_slice_n = _require_int(
+        "min_macro_slice_n", min_macro_slice_n, minimum=1
+    )
+    ref_list = (
+        list(reference_predictions)
+        if reference_predictions is not None
+        else pred_list
+    )
+
+    def _norm_rec(rec: Mapping[str, Any], field: str) -> str:
+        lang = str(rec.get("eval_lang", "en"))
+        if lang not in _UNIT_CANONICAL_BY_LANG:
+            lang = "en"
+        raw = str(rec.get(field, ""))
+        return normalize_answer(raw, lang=lang)
+
+    # Reference majority answer per (eval_lang, fact_type) slice and global top-K.
+    ref_by_slice: dict[str, Counter[str]] = {}
+    ref_global: Counter[str] = Counter()
+    for rec in ref_list:
+        skey = f"{rec.get('eval_lang', 'en')}:{rec.get('fact_type', 'unknown')}"
+        exp_norm = _norm_rec(rec, "expected")
+        ref_by_slice.setdefault(skey, Counter())[exp_norm] += 1
+        ref_global[exp_norm] += 1
+
+    top_k_answers = {
+        ans
+        for ans, _ in sorted(
+            ref_global.items(), key=lambda kv: (-kv[1], kv[0])
+        )[:top_k_frequent]
+    }
+
+    by_slice_recs: dict[str, list[Mapping[str, Any]]] = {}
+    for rec in pred_list:
+        skey = f"{rec.get('eval_lang', 'en')}:{rec.get('fact_type', 'unknown')}"
+        by_slice_recs.setdefault(skey, []).append(rec)
+
+    slices_out: dict[str, dict[str, Any]] = {}
+    macro_accs: list[float] = []
+    macro_maj_accs: list[float] = []
+    overall_majority_hits = 0
+
+    for skey in sorted(by_slice_recs):
+        recs = by_slice_recs[skey]
+        n = len(recs)
+        correct = sum(1 for r in recs if bool(r.get("correct")))
+        acc = correct / n if n else 0.0
+
+        pred_counts = Counter(_norm_rec(r, "predicted") for r in recs)
+        top1_pred, top1_pred_count = sorted(
+            pred_counts.items(), key=lambda kv: (-kv[1], kv[0])
+        )[0]
+
+        ref_counts = ref_by_slice.get(skey)
+        if ref_counts:
+            maj_answer = sorted(
+                ref_counts.items(), key=lambda kv: (-kv[1], kv[0])
+            )[0][0]
+        else:
+            local_counts = Counter(_norm_rec(r, "expected") for r in recs)
+            maj_answer = sorted(
+                local_counts.items(), key=lambda kv: (-kv[1], kv[0])
+            )[0][0]
+        maj_hits = sum(1 for r in recs if _norm_rec(r, "expected") == maj_answer)
+        overall_majority_hits += maj_hits
+        maj_acc = maj_hits / n if n else 0.0
+
+        slices_out[skey] = {
+            "total": n,
+            "correct": correct,
+            "acc": acc,
+            "majority_answer": maj_answer,
+            "majority_baseline_acc": maj_acc,
+            "lift_over_majority": acc - maj_acc,
+            "top1_predicted": top1_pred,
+            "top1_predicted_share": top1_pred_count / n if n else 0.0,
+        }
+        if n >= min_macro_slice_n:
+            macro_accs.append(acc)
+            macro_maj_accs.append(maj_acc)
+
+    long_tail_recs = [
+        r for r in pred_list if _norm_rec(r, "expected") not in top_k_answers
+    ]
+    lt_total = len(long_tail_recs)
+    lt_correct = sum(1 for r in long_tail_recs if bool(r.get("correct")))
+
+    total = len(pred_list)
+    overall_correct = sum(1 for r in pred_list if bool(r.get("correct")))
+    overall_acc = overall_correct / total if total else 0.0
+    overall_maj_acc = overall_majority_hits / total if total else 0.0
+
+    return {
+        "total": total,
+        "overall_acc": overall_acc,
+        "overall_majority_baseline_acc": overall_maj_acc,
+        "overall_lift_over_majority": overall_acc - overall_maj_acc,
+        "long_tail": {
+            "top_k_excluded": top_k_frequent,
+            "total": lt_total,
+            "correct": lt_correct,
+            "acc": lt_correct / lt_total if lt_total else 0.0,
+        },
+        "balanced_macro": {
+            "min_slice_n": min_macro_slice_n,
+            "slices_included": len(macro_accs),
+            "acc": sum(macro_accs) / len(macro_accs) if macro_accs else 0.0,
+            "majority_baseline_acc": (
+                sum(macro_maj_accs) / len(macro_maj_accs)
+                if macro_maj_accs
+                else 0.0
+            ),
+        },
+        "by_lang_and_fact_type": slices_out,
+    }
+
+
+def screen_answer_plausibility(
+    records: Sequence[Mapping[str, Any]],
+    *,
+    field: str = "predicted",
+) -> dict[str, Any]:
+    """Deterministic food-safety & unit-plausibility screen (SPEC-NAT-GOLD-1).
+
+    Flags impossible oven temperatures (<50 C or >320 C), zero/negative
+    quantities, multi-digit unit corruption artifacts (e.g. ``1125 sdt``), and
+    absurd cook times (>1440 min / >24 hours).
+    """
+    if isinstance(records, (str, bytes, bytearray)):
+        raise ValueError("records must be a sequence of mappings")
+    rec_list = list(records)
+    flagged_count = 0
+    reason_counts: Counter[str] = Counter()
+    samples: list[dict[str, Any]] = []
+
+    for idx, rec in enumerate(rec_list):
+        lang = str(rec.get("eval_lang", "en"))
+        if lang not in _UNIT_CANONICAL_BY_LANG:
+            lang = "en"
+        raw = str(rec.get(field, ""))
+        norm = normalize_answer(raw, lang=lang)
+        reasons: list[str] = []
+        for match in _PLAUSIBILITY_QTY_RE.finditer(norm):
+            val = float(match.group(1))
+            unit = match.group(2).lower()
+            lo, hi = _PLAUSIBILITY_LIMITS[unit]
+            if val <= 0.0:
+                reasons.append(f"nonpositive_{unit}")
+            elif val < lo:
+                reasons.append(f"below_min_{unit}")
+            elif val > hi:
+                reasons.append(f"above_max_{unit}")
+        if reasons:
+            flagged_count += 1
+            for r in set(reasons):
+                reason_counts[r] += 1
+            if len(samples) < 10:
+                samples.append(
+                    {
+                        "index": idx,
+                        "dish_id": rec.get("dish_id"),
+                        "fact_type": rec.get("fact_type"),
+                        "eval_lang": lang,
+                        "value": raw,
+                        "reasons": sorted(set(reasons)),
+                    }
+                )
+
+    total = len(rec_list)
+    return {
+        "field": field,
+        "total": total,
+        "flagged_count": flagged_count,
+        "flagged_rate": flagged_count / total if total else 0.0,
+        "by_reason": dict(sorted(reason_counts.items())),
+        "samples": samples,
+    }

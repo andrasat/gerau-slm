@@ -19,9 +19,12 @@
       "local_path": "data/raw/foodista_filtered/foodista-dolma-0000.json.gz",
       "permitted_uses": [
         "pretrain",
+        "sft_train_only",
         "tokenizer_train_seen_splits",
-        "eval_seen_unseen"
+        "eval_seen_unseen",
+        "rag_seen_only"
       ],
+      "url_stability_note": "Mutable Hugging Face /resolve/main/ URL; download fails closed if expected_sha256 does not match.",
       "language": "en",
       "domain": "cooking",
       "byte_size": 33786046
@@ -46,6 +49,7 @@
         "eval_seen_unseen",
         "rag_seen_only"
       ],
+      "url_stability_note": "Mutable Hugging Face /resolve/main/ URL; download fails closed if expected_sha256 does not match.",
       "language": "en",
       "domain": "cooking",
       "byte_size": 17318587
@@ -70,6 +74,7 @@
         "eval_seen_unseen",
         "rag_seen_only"
       ],
+      "url_stability_note": "Mutable Wikimedia /latest/ URL; download fails closed if expected_sha256 does not match.",
       "language": "id",
       "domain": "cooking_and_general",
       "byte_size": 15353327
@@ -91,7 +96,8 @@
         "pretrain",
         "sft_train_only",
         "tokenizer_train_seen_splits",
-        "eval_seen_unseen"
+        "eval_seen_unseen",
+        "rag_seen_only"
       ],
       "language": "id",
       "domain": "cooking",
@@ -112,6 +118,7 @@
       "local_path": "data/raw/wikipedia_id/train-00001-of-00003.parquet",
       "permitted_uses": [
         "pretrain",
+        "sft_train_only",
         "tokenizer_train_seen_splits",
         "eval_seen_unseen",
         "rag_seen_only"

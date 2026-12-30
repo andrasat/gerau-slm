@@ -79,11 +79,13 @@ from slm.corpus import NATURAL_SPLITS, deduplicate_and_group_families  # noqa: E
 from slm.data import generate_synthetic_corpus  # noqa: E402
 from slm.eval import (  # noqa: E402
     bytes_per_stored_fact,
+    compute_prior_adjusted_metrics,
     cross_lingual_matrix,
     evaluate_cloze,
     evaluate_generative_qa,
     inspect_routing,
     measure_expert_ablation,
+    screen_answer_plausibility,
 )
 from slm.model import TransformerLM  # noqa: E402
 from slm.rag import (  # noqa: E402
@@ -1032,38 +1034,56 @@ def _routing_summary(routing: dict[str, Any]) -> dict[str, Any]:
         fact_type: _mean_routing_stats(stats)
         for fact_type, stats in routing.get("by_fact_type", {}).items()
     }
+    by_lang_fact = {
+        key: _mean_routing_stats(stats)
+        for key, stats in routing.get("by_lang_and_fact_type", {}).items()
+    }
     return {
         **overall,
         "by_eval_lang_overview": by_lang,
         "by_fact_type_overview": by_fact,
+        "by_lang_and_fact_type_overview": by_lang_fact,
     }
 
 
 def _non_collapse_verdict(routing: dict[str, Any]) -> dict[str, Any]:
+    """Report overall non-collapse separately from per-slice balance (SPEC-NAT-GOLD-1)."""
     if not routing:
         return {}
-    layer_groups: list[dict[str, Any]] = [routing.get("overall", {})]
-    layer_groups.extend(routing.get("by_eval_lang", {}).values())
-    effs: list[float] = []
-    shares: list[float] = []
-    for group in layer_groups:
-        for stats in group.values():
-            effs.append(float(stats["effective_experts"]))
-            counts = stats["counts"]
-            shares.append(max(counts) / sum(counts))
-    min_eff = min(effs) if effs else 0.0
-    max_share = max(shares) if shares else 1.0
+
+    def _bounds(groups: list[dict[str, Any]]) -> tuple[float, float, bool]:
+        effs: list[float] = []
+        shares: list[float] = []
+        for group in groups:
+            for stats in group.values():
+                effs.append(float(stats["effective_experts"]))
+                counts = stats["counts"]
+                shares.append(max(counts) / sum(counts))
+        min_e = min(effs) if effs else 0.0
+        max_s = max(shares) if shares else 1.0
+        ok = bool(
+            min_e > NON_COLLAPSE_MIN_EFFECTIVE
+            and max_s < NON_COLLAPSE_MAX_SHARE
+        )
+        return min_e, max_s, ok
+
+    ov_min_eff, ov_max_share, ov_ok = _bounds([routing.get("overall", {})])
+    sl_groups = list(routing.get("by_eval_lang", {}).values())
+    sl_min_eff, sl_max_share, sl_ok = (
+        _bounds(sl_groups) if sl_groups else (ov_min_eff, ov_max_share, ov_ok)
+    )
     return {
         "criterion": (
             f"min_effective_experts > {NON_COLLAPSE_MIN_EFFECTIVE} and "
             f"max_expert_share < {NON_COLLAPSE_MAX_SHARE}"
         ),
-        "min_effective_experts": min_eff,
-        "max_expert_share": max_share,
-        "non_collapsed": bool(
-            min_eff > NON_COLLAPSE_MIN_EFFECTIVE
-            and max_share < NON_COLLAPSE_MAX_SHARE
-        ),
+        "min_effective_experts": ov_min_eff,
+        "max_expert_share": ov_max_share,
+        "non_collapsed": ov_ok,
+        "overall_non_collapsed": ov_ok,
+        "per_slice_min_effective_experts": sl_min_eff,
+        "per_slice_max_expert_share": sl_max_share,
+        "per_slice_balanced": sl_ok,
     }
 
 
@@ -3209,6 +3229,30 @@ def _build_variant_report(
                     cl_matrix[key] = cross_lingual_matrix(res["predictions"])
             if cl_matrix:
                 seed_entry["cross_lingual_matrix"] = cl_matrix
+        else:
+            # SPEC-NAT-GOLD-1: prior-adjusted/long-tail metrics + plausibility screen.
+            prior_adj: dict[str, Any] = {}
+            plausibility: dict[str, Any] = {}
+            dev_seen_preds = (
+                obj["post_sft_raw"]
+                .get("dev_seen_generative", {})
+                .get("predictions")
+            )
+            for key, res in obj["post_sft_raw"].items():
+                if isinstance(res, dict) and "predictions" in res:
+                    preds = res["predictions"]
+                    prior_adj[key] = compute_prior_adjusted_metrics(
+                        preds,
+                        reference_predictions=dev_seen_preds
+                        if dev_seen_preds
+                        else preds,
+                    )
+                    plausibility[key] = screen_answer_plausibility(
+                        preds, field="predicted"
+                    )
+            if prior_adj:
+                seed_entry["prior_adjusted_metrics"] = prior_adj
+                seed_entry["plausibility_screen"] = plausibility
         if obj.get("extra"):
             seed_entry["extra"] = obj["extra"]
         seed_reports[str(seed)] = seed_entry

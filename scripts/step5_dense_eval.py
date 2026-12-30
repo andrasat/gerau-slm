@@ -55,6 +55,7 @@ from slm.corpus import (
     NaturalDoc,
     build_natural_pretrain_dataset,
     build_natural_sft_and_eval,
+    check_split_decontamination,
     deduplicate_and_group_families,
     extract_natural_facts,
 )
@@ -172,6 +173,7 @@ class EffectiveArgs:
 @dataclass(frozen=True)
 class NaturalBundle:
     splits: dict[str, list[NaturalDoc]]
+    family_map: dict[str, str]
     family_count: int
     facts_stats: dict[str, Any]
     sft_pairs: tuple[tuple[str, str, str, str], ...]
@@ -430,8 +432,27 @@ def _load_tokenizer() -> ByteBPETokenizer:
     return tokenizer
 
 
-def _load_natural_splits(splits_dir: Path) -> dict[str, list[NaturalDoc]]:
+REGISTRY_PATH = Path("configs/data_registry.json")
+
+
+def _load_permitted_uses(
+    registry_path: Path = REGISTRY_PATH,
+) -> dict[str, set[str]]:
+    if not registry_path.is_file():
+        return {}
+    reg = _read_json(registry_path)
+    return {
+        s["id"]: set(s.get("permitted_uses") or ())
+        for s in reg.get("sources", [])
+        if isinstance(s, dict) and "id" in s
+    }
+
+
+def _load_natural_splits(
+    splits_dir: Path,
+) -> tuple[dict[str, list[NaturalDoc]], dict[str, str]]:
     splits: dict[str, list[NaturalDoc]] = {}
+    persisted_family_map: dict[str, str] = {}
     for split in NATURAL_SPLITS:
         path = splits_dir / f"{split}.jsonl"
         if not path.is_file():
@@ -446,46 +467,71 @@ def _load_natural_splits(splits_dir: Path) -> dict[str, list[NaturalDoc]]:
                     continue
                 raw = json.loads(line)
                 try:
-                    docs.append(
-                        NaturalDoc(
-                            doc_id=raw["doc_id"],
-                            source=raw["source"],
-                            lang=raw["lang"],
-                            kind=raw["kind"],
-                            title=raw["title"],
-                            family_key=raw["family_key"],
-                            text=raw["text"],
-                            text_sha256=raw["text_sha256"],
-                        )
+                    doc = NaturalDoc(
+                        doc_id=raw["doc_id"],
+                        source=raw["source"],
+                        lang=raw["lang"],
+                        kind=raw["kind"],
+                        title=raw["title"],
+                        family_key=raw["family_key"],
+                        text=raw["text"],
+                        text_sha256=raw["text_sha256"],
                     )
                 except KeyError as exc:
                     raise ValueError(
                         f"{path}:{line_no}: missing field {exc.args[0]!r}"
                     ) from exc
+                docs.append(doc)
+                if isinstance(raw.get("family_id"), str) and raw["family_id"]:
+                    persisted_family_map[doc.doc_id] = raw["family_id"]
         if not docs:
             raise ValueError(f"frozen natural split {split!r} is empty")
         splits[split] = docs
-    return splits
+    return splits, persisted_family_map
 
 
 def build_natural_bundle() -> NaturalBundle:
-    """Load frozen natural splits and rebuild facts/SFT/eval probes deterministically."""
-    splits = _load_natural_splits(SPLITS_DIR)
+    """Load frozen natural splits, verify decontamination, and build facts/SFT/eval."""
+    splits, persisted_family_map = _load_natural_splits(SPLITS_DIR)
     all_docs = [doc for split in NATURAL_SPLITS for doc in splits[split]]
-    deduped, family_map = deduplicate_and_group_families(
-        all_docs, jaccard_threshold=JACCARD_THRESHOLD
-    )
-    if len(deduped) != len(all_docs):
-        raise RuntimeError(
-            "frozen split files contain duplicate texts; cannot reconstruct families"
+    if len(persisted_family_map) == len(all_docs):
+        family_map = persisted_family_map
+        family_source = "persisted_jsonl"
+    else:
+        deduped, family_map = deduplicate_and_group_families(
+            all_docs, jaccard_threshold=JACCARD_THRESHOLD
         )
+        if len(deduped) != len(all_docs):
+            raise RuntimeError(
+                "frozen split files contain duplicate texts; cannot reconstruct families"
+            )
+        family_source = "recomputed"
     missing = [doc.doc_id for doc in all_docs if doc.doc_id not in family_map]
     if missing:
         raise RuntimeError(
             f"family reconstruction missing {len(missing)} docs, e.g. {missing[:3]}"
         )
+    # Review B10: enforce split decontamination on every frozen-split load.
+    decontam = check_split_decontamination(splits, family_map)
+    if not decontam["clean"]:
+        raise RuntimeError(
+            f"frozen natural splits failed decontamination on load: {decontam}"
+        )
+
+    # Review B9: enforce permitted_uses from configs/data_registry.json.
+    permitted = _load_permitted_uses()
+    facts_splits: dict[str, list[NaturalDoc]] = {}
+    for split_name, docs in splits.items():
+        req_use = "sft_train_only" if split_name == "train_sft" else "eval_seen_unseen"
+        if permitted:
+            facts_splits[split_name] = [
+                d for d in docs if req_use in permitted.get(d.source, set())
+            ]
+        else:
+            facts_splits[split_name] = list(docs)
+
     facts_by_split, facts_stats = extract_natural_facts(
-        splits,
+        facts_splits,
         family_map,
         min_consensus=NATURAL_MIN_CONSENSUS,
         max_train_facts=NATURAL_MAX_TRAIN_FACTS,
@@ -498,6 +544,8 @@ def build_natural_bundle() -> NaturalBundle:
     templates_sha = _sha256_file(EVAL_TEMPLATES_PATH)
     meta = {
         "family_count": len(set(family_map.values())),
+        "family_source": family_source,
+        "decontamination": decontam,
         "jaccard_threshold": JACCARD_THRESHOLD,
         "min_consensus": NATURAL_MIN_CONSENSUS,
         "max_train_facts": NATURAL_MAX_TRAIN_FACTS,
@@ -520,6 +568,7 @@ def build_natural_bundle() -> NaturalBundle:
     }
     return NaturalBundle(
         splits=splits,
+        family_map=family_map,
         family_count=len(set(family_map.values())),
         facts_stats=facts_stats,
         sft_pairs=tuple(sft_pairs),

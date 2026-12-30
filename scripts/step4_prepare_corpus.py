@@ -43,8 +43,10 @@ from slm.corpus import (
     NATURAL_SPLITS,
     NaturalDoc,
     build_family_splits,
+    build_natural_sft_and_eval,
     check_split_decontamination,
     deduplicate_and_group_families,
+    extract_natural_facts,
     normalize_family_key,
     tokenizer_training_corpus,
 )
@@ -94,8 +96,30 @@ EN_WIKI_GENERAL_DOCS = 442
 # ---------------------------------------------------------------------------
 
 _WS_RE = re.compile(r"\s+")
+_HSPACE_RE = re.compile(r"[ \t\f\v]+")
+_HTML_BLOCK_END_RE = re.compile(
+    r"(?:<br\s*/?>|</(?:p|div|li|tr|h[1-6]|section|article)>)", re.I
+)
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+_POISON_OR_JUNK_RE = re.compile(
+    r"(?:<script\b|javascript:|ignore\s+(?:all\s+)?previous\s+instructions|"
+    r"system\s+prompt\s*:)",
+    re.I,
+)
+_FOODISTA_SECTION_RE = re.compile(
+    r"(?im)^\s*(?:ingredients?|directions?|instructions?|preparation|method)\b"
+)
+_FOODISTA_QTY_RE = re.compile(
+    r"(?i)(?<![\w.,])(?:\d+(?:[.,/]\d+)?|[½¼¾⅓⅔⅛])[ \t]*"
+    r"(?:cups?|tablespoons?|teaspoons?|tbsp|tsp|ounces?|oz|pounds?|lbs?|lb|"
+    r"grams?|gr|kg|ml|liters?|cloves?|slices?|pinch|cans?|sticks?)\b"
+)
+_FOODISTA_COOK_VERB_RE = re.compile(
+    r"(?i)\b(?:cook|bake|boil|simmer|stir|mix|chop|slice|heat|preheat|fry|"
+    r"saute|sauté|roast|whisk|combine|serve|season|pour|add|blend|grill|"
+    r"drain|chopped|minced|diced|sliced)\b"
+)
 
 # MediaWiki cleaning.
 _WIKI_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
@@ -236,21 +260,60 @@ def _log(message: str) -> None:
 
 
 def _clean_plain_text(raw: str) -> str:
-    """Strip HTML tags, unescape entities, and collapse whitespace."""
+    """Strip HTML tags, unescape entities, and collapse all whitespace (single line)."""
     text = _HTML_TAG_RE.sub(" ", raw or "")
     text = html.unescape(text)
     text = _CONTROL_RE.sub(" ", text)
     return _WS_RE.sub(" ", text).strip()
 
 
+def _clean_multiline_text(raw: str) -> str:
+    """Strip HTML tags, unescape entities, and preserve line boundaries (review B1).
+
+    Collapses horizontal whitespace inside each line and drops blank lines so
+    ingredient-first Indonesian recipes stay one ingredient per line.
+    """
+    text = _HTML_BLOCK_END_RE.sub("\n", raw or "")
+    text = _HTML_TAG_RE.sub(" ", text)
+    text = html.unescape(text)
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = _CONTROL_RE.sub(" ", text)
+    cleaned_lines: list[str] = []
+    for ln in text.split("\n"):
+        collapsed = _HSPACE_RE.sub(" ", ln).strip()
+        if collapsed:
+            cleaned_lines.append(collapsed)
+    return "\n".join(cleaned_lines)
+
+
+def _has_poisoning_or_markup_junk(text: str) -> bool:
+    """Basic deterministic anti-poisoning / raw-markup quarantine gate."""
+    return bool(_POISON_OR_JUNK_RE.search(text))
+
+
+def _is_foodista_recipe(title: str, cleaned: str) -> bool:
+    """Filter Foodista documents to genuine recipes (review B6).
+
+    Rejects news/blog/diet posts tagged as Foodista documents that lack both
+    recipe section headers and repeated cooking quantity + action structure.
+    """
+    if _FOODISTA_SECTION_RE.search(cleaned):
+        return True
+    qtys = _FOODISTA_QTY_RE.findall(cleaned)
+    verbs = {v.lower() for v in _FOODISTA_COOK_VERB_RE.findall(cleaned)}
+    if len(qtys) >= 2 and len(verbs) >= 2:
+        return True
+    return False
+
+
 def _clean_wikitext(raw: str) -> str:
-    """Strip common MediaWiki markup into plain prose."""
-    text = raw or ""
+    """Strip common MediaWiki markup into line-preserving plain text (review B1)."""
+    text = (raw or "").replace("\r\n", "\n").replace("\r", "\n")
     text = _WIKI_COMMENT_RE.sub(" ", text)
     text = _WIKI_REF_RE.sub(" ", text)
     text = _WIKI_FILE_RE.sub(" ", text)
     text = _WIKI_CAT_RE.sub(" ", text)
-    text = _WIKI_TABLE_RE.sub(" ", text)
+    text = _WIKI_TABLE_RE.sub("\n", text)
     for _ in range(20):
         new_text = _WIKI_TEMPLATE_RE.sub(" ", text)
         if new_text == text:
@@ -261,12 +324,12 @@ def _clean_wikitext(raw: str) -> str:
     text = _WIKI_EXT_LINK_RE.sub(r"\1", text)
     text = _WIKI_BARE_EXT_RE.sub(" ", text)
     text = _WIKI_URL_RE.sub(" ", text)
-    text = _WIKI_HEADING_RE.sub(r"\1", text)
-    text = _WIKI_HR_RE.sub(" ", text)
+    text = _WIKI_HEADING_RE.sub(r"\n\1\n", text)
+    text = _WIKI_HR_RE.sub("\n", text)
     text = _WIKI_BOLD_RE.sub("", text)
     text = _WIKI_LIST_PREFIX_RE.sub("", text)
     text = _WIKI_MAGIC_RE.sub(" ", text)
-    return _clean_plain_text(text)
+    return _clean_multiline_text(text)
 
 
 def _truncate_text(text: str, max_chars: int) -> str:
@@ -327,13 +390,19 @@ def _reservoir_add(
 
 
 def download_source(source: dict[str, Any]) -> None:
-    """Download one registry source if absent, verify, and refresh metadata."""
+    """Download one registry source if absent, verify SHA-256 BEFORE moving (review B9)."""
     local_path = Path(source["local_path"])
     local_path.parent.mkdir(parents=True, exist_ok=True)
     expected = source.get("expected_sha256")
 
     if local_path.exists():
         _log(f"[keep] {source['id']} -> {local_path}")
+        actual = _sha256_file(local_path)
+        if expected is not None and actual != expected:
+            raise ValueError(
+                f"SHA-256 mismatch for existing {source['id']}: "
+                f"expected {expected}, got {actual}"
+            )
     else:
         tmp_path = local_path.with_name(local_path.name + ".tmp")
         _log(f"[download] {source['id']} -> {local_path}")
@@ -347,29 +416,32 @@ def download_source(source: dict[str, Any]) -> None:
                     if not chunk:
                         break
                     out.write(chunk)
-        except Exception:
+            actual = _sha256_file(tmp_path)
+            if expected is not None and actual != expected:
+                raise ValueError(
+                    f"SHA-256 mismatch for downloaded {source['id']}: "
+                    f"expected {expected}, got {actual}"
+                )
+            tmp_path.replace(local_path)
+        except BaseException:
             if tmp_path.exists():
                 tmp_path.unlink()
             raise
-        tmp_path.replace(local_path)
 
-    actual = _sha256_file(local_path)
-    if expected is not None and actual != expected:
-        raise ValueError(
-            f"SHA-256 mismatch for {source['id']}: expected {expected}, got {actual}"
-        )
     source["sha256"] = actual
     source["byte_size"] = local_path.stat().st_size
     _log(f"[verified] {source['id']} sha256={actual} bytes={source['byte_size']}")
 
 
 def download_all_sources(registry_path: Path) -> dict[str, Any]:
-    registry = json.loads(registry_path.read_text(encoding="utf-8"))
+    raw_before = registry_path.read_text(encoding="utf-8")
+    registry = json.loads(raw_before)
     for source in registry["sources"]:
         download_source(source)
-    registry_path.write_text(
-        json.dumps(registry, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
+    raw_after = json.dumps(registry, ensure_ascii=False, indent=2) + "\n"
+    # Review E6: only rewrite registry if content actually changed.
+    if raw_after != raw_before:
+        registry_path.write_text(raw_after, encoding="utf-8")
     return registry
 
 
@@ -399,12 +471,14 @@ def _source_stats(docs: list[NaturalDoc]) -> dict[str, Any]:
 
 
 def parse_foodista(path: Path) -> tuple[list[NaturalDoc], dict[str, Any]]:
-    """Parse Common Pile Foodista filtered JSONL gzip, sample up to cap."""
+    """Parse Common Pile Foodista filtered JSONL gzip, filtering to actual recipes."""
     rng = random.Random(f"{SEED}:foodista")
     reservoir: list[tuple[str, str, str]] = []
     total_lines = 0
     skipped_first_post = 0
     skipped_short = 0
+    quarantined_non_recipe = 0
+    quarantined_junk = 0
     eligible = 0
     with gzip.open(path, "rt", encoding="utf-8") as handle:
         for line in handle:
@@ -428,11 +502,17 @@ def parse_foodista(path: Path) -> tuple[list[NaturalDoc], dict[str, Any]]:
                 if _FOODISTA_META_LINE_RE.match(stripped):
                     continue
                 kept_lines.append(stripped)
-            cleaned = _clean_plain_text("\n".join(kept_lines))
+            cleaned = _clean_multiline_text("\n".join(kept_lines))
             if len(cleaned) < FOODISTA_MIN_CHARS:
                 skipped_short += 1
                 continue
+            if _has_poisoning_or_markup_junk(cleaned):
+                quarantined_junk += 1
+                continue
             title = _clean_plain_text(title_raw)
+            if not _is_foodista_recipe(title, cleaned):
+                quarantined_non_recipe += 1
+                continue
             native_id = str(obj.get("id") if obj.get("id") is not None else total_lines)
             eligible += 1
             _reservoir_add(
@@ -457,9 +537,14 @@ def parse_foodista(path: Path) -> tuple[list[NaturalDoc], dict[str, Any]]:
         "total_rows": total_lines,
         "skipped_first_post": skipped_first_post,
         "skipped_short": skipped_short,
+        "quarantined_non_recipe": quarantined_non_recipe,
+        "quarantined_junk": quarantined_junk,
         "eligible": eligible,
         "sampled": len(docs),
-        "note": "Reservoir-sampled; Foodista byline lines stripped.",
+        "note": (
+            "Line-preserving; Foodista byline stripped; non-recipe blog/news "
+            "posts quarantined (review B6)."
+        ),
     }
     return docs, stats
 
@@ -489,9 +574,9 @@ def parse_wikibooks_en(path: Path) -> tuple[list[NaturalDoc], dict[str, Any]]:
                 if low.startswith("cookbook | recipes") or low.startswith("cookbook | recipe"):
                     continue
                 kept_lines.append(stripped)
-        body = _clean_plain_text("\n".join(kept_lines))
-        text = _clean_plain_text(f"{title}\n{body}") if body else title
-        if len(text) < WIKIBOOKS_EN_MIN_CHARS:
+        body = _clean_multiline_text("\n".join(kept_lines))
+        text = _clean_multiline_text(f"{title}\n{body}") if body else title
+        if len(text) < WIKIBOOKS_EN_MIN_CHARS or _has_poisoning_or_markup_junk(text):
             skipped_short += 1
             continue
         eligible += 1
@@ -594,7 +679,17 @@ def parse_id_wikibooks(path: Path) -> tuple[list[NaturalDoc], dict[str, Any]]:
                 skipped_short += 1
                 continue
             body = _truncate_text(body, ID_WIKIBOOKS_MAX_CHARS)
-            full_text = _clean_plain_text(f"{title}\n{body}") if title else body
+            # Strip Wikibooks book-path prefix ("Book Title/Dish Name" -> "Dish Name")
+            # so subpage dishes get clean titles and do not share 10-word book prefixes.
+            clean_title = title
+            if "/" in clean_title:
+                leaf = clean_title.rsplit("/", 1)[-1].strip()
+                if len(leaf) >= 3:
+                    clean_title = leaf
+            full_text = _clean_multiline_text(f"{clean_title}\n{body}") if clean_title else body
+            if _has_poisoning_or_markup_junk(full_text):
+                skipped_short += 1
+                continue
             if _classify_id_wikibooks(title, body):
                 recipe_docs.append(
                     _make_doc(
@@ -602,7 +697,7 @@ def parse_id_wikibooks(path: Path) -> tuple[list[NaturalDoc], dict[str, Any]]:
                         native_id=page_id,
                         lang="id",
                         kind="recipe",
-                        title=title,
+                        title=clean_title,
                         text=full_text,
                     )
                 )
@@ -696,8 +791,8 @@ def parse_lorthgyu(path: Path) -> tuple[list[NaturalDoc], dict[str, Any]]:
                 parts.extend(
                     f"{i}. {step}" for i, step in enumerate(steps, start=1)
                 )
-            text = _clean_plain_text("\n".join(parts))
-            if len(text) < LORTHGYU_MIN_CHARS:
+            text = _clean_multiline_text("\n".join(parts))
+            if len(text) < LORTHGYU_MIN_CHARS or _has_poisoning_or_markup_junk(text):
                 skipped_short += 1
                 continue
             native_id = str(row.get("id") if row.get("id") is not None else total)
@@ -770,8 +865,8 @@ def parse_wikipedia_id(path: Path) -> tuple[list[NaturalDoc], dict[str, Any]]:
                 skipped_short += 1
                 continue
             title = _clean_plain_text(str(raw_title or ""))
-            body = _clean_plain_text(str(raw_text or ""))
-            if len(body) < ID_WIKI_MIN_CHARS:
+            body = _clean_multiline_text(str(raw_text or ""))
+            if len(body) < ID_WIKI_MIN_CHARS or _has_poisoning_or_markup_junk(body):
                 skipped_short += 1
                 continue
             title_low = title.lower()
@@ -780,11 +875,11 @@ def parse_wikipedia_id(path: Path) -> tuple[list[NaturalDoc], dict[str, Any]]:
             if _is_id_wiki_culinary(title, body):
                 culinary_eligible += 1
                 truncated = _truncate_text(body, ID_WIKI_MAX_CHARS)
-                full_text = _clean_plain_text(f"{title}\n{truncated}")
+                full_text = _clean_multiline_text(f"{title}\n{truncated}")
                 culinary_raw.append((str(page_id), title, "recipe", full_text))
                 continue
             truncated = _truncate_text(body, ID_WIKI_MAX_CHARS)
-            full_text = _clean_plain_text(f"{title}\n{truncated}")
+            full_text = _clean_multiline_text(f"{title}\n{truncated}")
             general_eligible += 1
             _reservoir_add(
                 general_reservoir,
@@ -864,8 +959,8 @@ def parse_wikipedia_en(path: Path) -> tuple[list[NaturalDoc], dict[str, Any]]:
                 skipped_short += 1
                 continue
             title = _clean_plain_text(str(raw_title or ""))
-            body = _clean_plain_text(str(raw_text or ""))
-            if len(body) < EN_WIKI_MIN_CHARS:
+            body = _clean_multiline_text(str(raw_text or ""))
+            if len(body) < EN_WIKI_MIN_CHARS or _has_poisoning_or_markup_junk(body):
                 skipped_short += 1
                 continue
             title_low = title.lower()
@@ -876,7 +971,8 @@ def parse_wikipedia_en(path: Path) -> tuple[list[NaturalDoc], dict[str, Any]]:
             ):
                 skipped_list += 1
                 continue
-            full_text = _truncate_text(f"{title}\n{body}", EN_WIKI_MAX_CHARS)
+            truncated = _truncate_text(body, EN_WIKI_MAX_CHARS)
+            full_text = _clean_multiline_text(f"{title}\n{truncated}")
             eligible += 1
             _reservoir_add(
                 reservoir,
@@ -1005,12 +1101,15 @@ def _split_stats(docs: list[NaturalDoc]) -> dict[str, Any]:
     }
 
 
-def _write_split_file(path: Path, docs: list[NaturalDoc]) -> dict[str, Any]:
+def _write_split_file(
+    path: Path, docs: list[NaturalDoc], family_map: dict[str, str]
+) -> dict[str, Any]:
     path.parent.mkdir(parents=True, exist_ok=True)
     lines: list[str] = []
     for doc in docs:
         payload = {
             "doc_id": doc.doc_id,
+            "family_id": family_map[doc.doc_id],
             "source": doc.source,
             "lang": doc.lang,
             "kind": doc.kind,
@@ -1168,6 +1267,15 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Only download/verify registry sources and refresh the registry.",
     )
+    parser.add_argument(
+        "--splits-only",
+        action="store_true",
+        help=(
+            "Regenerate frozen natural splits and split_manifest.json while "
+            "keeping the existing locked data/processed/tokenizer.json intact "
+            "(verifies round-trip & fertility on the locked tokenizer)."
+        ),
+    )
     args = parser.parse_args(argv)
 
     registry = download_all_sources(REGISTRY_PATH)
@@ -1175,6 +1283,16 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     eval_template_counts = _validate_eval_templates(EVAL_TEMPLATES_PATH)
     _log(f"[templates] validated {eval_template_counts}")
+
+    # Enforce permitted_uses from configs/data_registry.json (review B9).
+    permitted_by_source: dict[str, set[str]] = {
+        s["id"]: set(s.get("permitted_uses") or ()) for s in registry["sources"]
+    }
+    for sid, uses in permitted_by_source.items():
+        if "pretrain" not in uses:
+            raise RuntimeError(
+                f"registry source {sid!r} does not permit 'pretrain'"
+            )
 
     # 2. Parse and clean sources.
     docs, parse_summary = build_corpus(registry)
@@ -1190,7 +1308,7 @@ def main(argv: list[str] | None = None) -> int:
     corpus_mix_before = _mix_summary(docs)
     _log(f"[corpus] parsed docs={len(docs)} mix={corpus_mix_before}")
 
-    # 3. Dedupe, family split, decontamination.
+    # 3. Dedupe, family split, decontamination (with real eval items — review B5).
     exact_unique = len({d.text_sha256 for d in docs})
     deduped, family_map = deduplicate_and_group_families(
         docs, jaccard_threshold=JACCARD_THRESHOLD
@@ -1213,16 +1331,66 @@ def main(argv: list[str] | None = None) -> int:
     _log(f"[dedupe] {dedupe_report}")
 
     splits = build_family_splits(deduped, family_map, seed=SEED, ratios=SPLIT_RATIOS)
-    decontam = check_split_decontamination(splits, family_map)
+    # Build real unseen eval prompts + template strings and decontaminate seen
+    # splits against them (review B5).
+    eval_templates = json.loads(EVAL_TEMPLATES_PATH.read_text(encoding="utf-8"))
+    facts_by_split, facts_stats = extract_natural_facts(
+        splits, family_map, min_consensus=0.80, max_train_facts=1000, seed=SEED
+    )
+    _, eval_probes = build_natural_sft_and_eval(
+        facts_by_split, eval_templates, seed=SEED
+    )
+    eval_texts: list[str] = []
+    for unseen_split in ("dev_unseen", "test_unseen"):
+        for probe in eval_probes.get(unseen_split, ()):
+            eval_texts.append(probe.prompt)
+    decontam = check_split_decontamination(
+        splits, family_map, eval_texts=eval_texts
+    )
+    decontam_removed_by_kind: Counter[str] = Counter()
+    if not decontam["clean"] and decontam["eval_overlap_count"] > 0:
+        # Decontaminate any seen doc whose text shares an 8-gram with unseen
+        # eval items so unseen splits stay strictly leak-free (review B5).
+        from slm.corpus import _normalized_text_variants, _word_tokens
+
+        eval_ngrams: set[tuple[str, ...]] = set()
+        for et in eval_texts:
+            for var in _normalized_text_variants(et):
+                words = _word_tokens(var)
+                for idx in range(len(words) - 7):
+                    eval_ngrams.add(tuple(words[idx : idx + 8]))
+        for seen_split in ("train_sft", "dev_seen", "test_seen"):
+            kept_docs: list[NaturalDoc] = []
+            for doc in splits[seen_split]:
+                hit = False
+                for var in _normalized_text_variants(doc.text, lang=doc.lang):
+                    words = _word_tokens(var)
+                    if any(
+                        tuple(words[i : i + 8]) in eval_ngrams
+                        for i in range(len(words) - 7)
+                    ):
+                        hit = True
+                        break
+                if hit:
+                    decontam_removed_by_kind[doc.kind] += 1
+                    continue
+                kept_docs.append(doc)
+            splits[seen_split] = kept_docs
+        decontam = check_split_decontamination(
+            splits, family_map, eval_texts=eval_texts
+        )
+    decontam["seen_docs_removed_by_decontam"] = dict(
+        sorted(decontam_removed_by_kind.items())
+    )
     if not decontam["clean"] or decontam["recipe_family_key_overlap_count"] != 0:
         raise RuntimeError(f"split decontamination failed: {decontam}")
-    _log(f"[splits] decontamination={decontam}")
+    _log(f"[splits] decontamination={decontam} facts_stats={facts_stats}")
 
     splits_manifest: dict[str, Any] = {}
     for split_name in NATURAL_SPLITS:
         split_docs = splits[split_name]
         file_path = SPLITS_DIR / f"{split_name}.jsonl"
-        file_info = _write_split_file(file_path, split_docs)
+        file_info = _write_split_file(file_path, split_docs, family_map)
         stats = _split_stats(split_docs)
         stats.update(file_info)
         splits_manifest[split_name] = stats
@@ -1231,52 +1399,88 @@ def main(argv: list[str] | None = None) -> int:
             f"lang={stats['lang']} kind={stats['kind']} sha256={file_info['sha256']}"
         )
 
-    # 4. Train tokenizer on seen splits only and evaluate vocab cuts.
+    # 4. Tokenizer: train on seen splits only, or verify locked tokenizer (--splits-only).
+    tok_eligible_splits = {
+        split_name: [
+            d
+            for d in split_docs
+            if "tokenizer_train_seen_splits" in permitted_by_source.get(d.source, set())
+        ]
+        for split_name, split_docs in splits.items()
+    }
     tok_texts, tok_meta = tokenizer_training_corpus(
-        splits,
+        tok_eligible_splits,
         max_chars_per_lang=TOKENIZER_MAX_CHARS_PER_LANG,
         seed=SEED,
     )
-    if tok_meta["excluded_splits"] != ["dev_unseen", "test_unseen"]:
+    # Review E6: assert actual hash disjointness between tokenizer corpus and unseen splits.
+    unseen_hashes = {
+        d.text_sha256
+        for split_name in ("dev_unseen", "test_unseen")
+        for d in splits[split_name]
+    }
+    tok_hashes = {_sha256_text(t) for t in tok_texts}
+    if not tok_hashes.isdisjoint(unseen_hashes):
         raise RuntimeError(
-            f"tokenizer corpus included unexpected splits: {tok_meta['excluded_splits']}"
+            "tokenizer training corpus overlapped unseen split text hashes"
         )
-    _log(
-        f"[tokenizer] training on {len(tok_texts)} docs "
-        f"(en_chars={tok_meta['en_chars']}, id_chars={tok_meta['id_chars']}, "
-        f"corpus_sha256={tok_meta['corpus_sha256']})"
-    )
-    bpe_16k = ByteBPETokenizer.train(tok_texts, vocab_size=TRAIN_VOCAB_SIZE)
-    if bpe_16k.vocab_size != TRAIN_VOCAB_SIZE:
-        raise RuntimeError(
-            f"tokenizer stopped at vocab {bpe_16k.vocab_size}, "
-            f"expected {TRAIN_VOCAB_SIZE}"
-        )
-    TOKENIZER_16K_PATH.parent.mkdir(parents=True, exist_ok=True)
-    bpe_16k.save(TOKENIZER_16K_PATH)
-    _log(f"[tokenizer] saved 16k tokenizer -> {TOKENIZER_16K_PATH}")
 
-    vocab_table = evaluate_vocab_cuts(bpe_16k, splits["dev_seen"])
-    for vocab_size in VOCAB_CUTS:
-        row = vocab_table[str(vocab_size)]
+    if args.splits_only:
+        if not TOKENIZER_PATH.is_file():
+            raise FileNotFoundError(
+                f"--splits-only requires existing locked tokenizer at {TOKENIZER_PATH}"
+            )
+        loaded = ByteBPETokenizer.load(TOKENIZER_PATH)
+        if loaded.vocab_size != DEFAULT_VOCAB_CUT:
+            raise RuntimeError(
+                f"loaded tokenizer vocab {loaded.vocab_size} != {DEFAULT_VOCAB_CUT}"
+            )
+        vocab_table = {}
+        if TOKENIZER_16K_PATH.is_file():
+            bpe_16k = ByteBPETokenizer.load(TOKENIZER_16K_PATH)
+            vocab_table = evaluate_vocab_cuts(bpe_16k, splits["dev_seen"])
         _log(
-            f"[vocab {vocab_size}] en_tpw={row['en']['tokens_per_word']:.4f} "
-            f"id_tpw={row['id']['tokens_per_word']:.4f} "
-            f"en_ctx={row['en_effective_context_words']} "
-            f"id_ctx={row['id_effective_context_words']} "
-            f"embed={row['embedding_params']} "
-            f"small_total={row['dense_small_total_params']} "
-            f"large_total={row['dense_large_total_params']} "
-            f"routed_total={row['routed_total_params']}"
+            f"[tokenizer] kept locked {DEFAULT_VOCAB_CUT} tokenizer at "
+            f"{TOKENIZER_PATH} (sha256={_sha256_file(TOKENIZER_PATH)})"
         )
+    else:
+        _log(
+            f"[tokenizer] training on {len(tok_texts)} docs "
+            f"(en_chars={tok_meta['en_chars']}, id_chars={tok_meta['id_chars']}, "
+            f"corpus_sha256={tok_meta['corpus_sha256']})"
+        )
+        bpe_16k = ByteBPETokenizer.train(tok_texts, vocab_size=TRAIN_VOCAB_SIZE)
+        if bpe_16k.vocab_size != TRAIN_VOCAB_SIZE:
+            raise RuntimeError(
+                f"tokenizer stopped at vocab {bpe_16k.vocab_size}, "
+                f"expected {TRAIN_VOCAB_SIZE}"
+            )
+        TOKENIZER_16K_PATH.parent.mkdir(parents=True, exist_ok=True)
+        bpe_16k.save(TOKENIZER_16K_PATH)
+        _log(f"[tokenizer] saved 16k tokenizer -> {TOKENIZER_16K_PATH}")
 
-    final_tok = bpe_16k.truncate(DEFAULT_VOCAB_CUT)
-    final_tok.save(TOKENIZER_PATH)
-    loaded = ByteBPETokenizer.load(TOKENIZER_PATH)
-    if loaded.vocab_size != DEFAULT_VOCAB_CUT:
-        raise RuntimeError(
-            f"loaded tokenizer vocab {loaded.vocab_size} != {DEFAULT_VOCAB_CUT}"
-        )
+        vocab_table = evaluate_vocab_cuts(bpe_16k, splits["dev_seen"])
+        for vocab_size in VOCAB_CUTS:
+            row = vocab_table[str(vocab_size)]
+            _log(
+                f"[vocab {vocab_size}] en_tpw={row['en']['tokens_per_word']:.4f} "
+                f"id_tpw={row['id']['tokens_per_word']:.4f} "
+                f"en_ctx={row['en_effective_context_words']} "
+                f"id_ctx={row['id_effective_context_words']} "
+                f"embed={row['embedding_params']} "
+                f"small_total={row['dense_small_total_params']} "
+                f"large_total={row['dense_large_total_params']} "
+                f"routed_total={row['routed_total_params']}"
+            )
+
+        final_tok = bpe_16k.truncate(DEFAULT_VOCAB_CUT)
+        final_tok.save(TOKENIZER_PATH)
+        loaded = ByteBPETokenizer.load(TOKENIZER_PATH)
+        if loaded.vocab_size != DEFAULT_VOCAB_CUT:
+            raise RuntimeError(
+                f"loaded tokenizer vocab {loaded.vocab_size} != {DEFAULT_VOCAB_CUT}"
+            )
+
     roundtrip_docs = 0
     roundtrip_chars = 0
     for split_name in ("dev_seen", "dev_unseen"):
@@ -1290,14 +1494,15 @@ def main(argv: list[str] | None = None) -> int:
             roundtrip_docs += 1
             roundtrip_chars += len(doc.text)
     _log(
-        f"[tokenizer] saved {DEFAULT_VOCAB_CUT} tokenizer -> {TOKENIZER_PATH}; "
+        f"[tokenizer] verified {DEFAULT_VOCAB_CUT} tokenizer at {TOKENIZER_PATH}; "
         f"round-trip ok for {roundtrip_docs} docs"
     )
 
     # 5. Write manifest (metadata/hashes only, no raw text).
     manifest = {
-        "manifest_version": "1.0",
+        "manifest_version": "2.0",
         "generated_by": "scripts/step4_prepare_corpus.py",
+        "splits_only_kept_locked_tokenizer": bool(args.splits_only),
         "seed": SEED,
         "jaccard_threshold": JACCARD_THRESHOLD,
         "split_ratios": list(SPLIT_RATIOS),
@@ -1307,6 +1512,7 @@ def main(argv: list[str] | None = None) -> int:
         "corpus_mix_before_dedupe": corpus_mix_before,
         "parse_summary": parse_summary,
         "dedupe": dedupe_report,
+        "facts_extraction_summary": facts_stats,
         "splits": splits_manifest,
         "decontamination": decontam,
         "tokenizer": {
@@ -1319,9 +1525,13 @@ def main(argv: list[str] | None = None) -> int:
                 "corpus_sha256": tok_meta["corpus_sha256"],
             },
             "trained_vocab_size": TRAIN_VOCAB_SIZE,
-            "merges_learned": len(bpe_16k.merges),
+            "merges_learned": len(loaded.merges),
             "tokenizer_16k_file": str(TOKENIZER_16K_PATH),
-            "tokenizer_16k_sha256": _sha256_file(TOKENIZER_16K_PATH),
+            "tokenizer_16k_sha256": (
+                _sha256_file(TOKENIZER_16K_PATH)
+                if TOKENIZER_16K_PATH.is_file()
+                else None
+            ),
             "vocab_cuts": vocab_table,
             "chosen_vocab_size": DEFAULT_VOCAB_CUT,
             "chosen_tokenizer_file": str(TOKENIZER_PATH),
@@ -1341,11 +1551,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     _log(f"[manifest] wrote {SPLIT_MANIFEST_PATH}")
 
-    registry["splits_manifest"] = str(SPLIT_MANIFEST_PATH)
-    REGISTRY_PATH.write_text(
-        json.dumps(registry, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    if registry.get("splits_manifest") != str(SPLIT_MANIFEST_PATH):
+        registry["splits_manifest"] = str(SPLIT_MANIFEST_PATH)
+        REGISTRY_PATH.write_text(
+            json.dumps(registry, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
     return 0
 
 

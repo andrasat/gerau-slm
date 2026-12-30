@@ -1159,3 +1159,61 @@ def test_p7_random_router_ablation_restores_state_on_exception(monkeypatch):
     assert model.training is True
     assert torch.equal(model.blocks[2].ffn.router._gen.get_state(), before_gen)
     assert torch.equal(model.blocks[2].ffn.w_down.data, before_w)
+
+
+def test_p8_prior_adjusted_metrics_plausibility_and_routing_crosstab():
+    """SPEC-NAT-GOLD-1: prior-adjusted/long-tail metrics, plausibility screen, routing cross-tab."""
+    from slm.eval import compute_prior_adjusted_metrics, screen_answer_plausibility
+
+    # Simulate a "1 cup" prior-guessing model on EN ingredient_quantity.
+    preds = [
+        {"dish_id": f"d{i}", "eval_lang": "en", "fact_type": "ingredient_quantity",
+         "expected": "1 cup" if i < 12 else f"{i} g", "predicted": "1 cup", "correct": i < 12}
+        for i in range(25)
+    ] + [
+        {"dish_id": f"i{i}", "eval_lang": "id", "fact_type": "cook_time",
+         "expected": "30 menit" if i < 10 else f"{20 + i} menit",
+         "predicted": "30 menit" if i < 5 else "45 menit",
+         "correct": i < 5}
+        for i in range(20)
+    ]
+    prior = compute_prior_adjusted_metrics(preds, top_k_frequent=2, min_macro_slice_n=20)
+    en_slice = prior["by_lang_and_fact_type"]["en:ingredient_quantity"]
+    assert en_slice["majority_answer"] == "1 cup"
+    assert en_slice["top1_predicted"] == "1 cup"
+    assert en_slice["top1_predicted_share"] == pytest.approx(1.0)
+    assert en_slice["lift_over_majority"] == pytest.approx(0.0)
+    assert prior["long_tail"]["acc"] == pytest.approx(0.0)
+    assert prior["balanced_macro"]["slices_included"] == 2
+
+    # Plausibility screen flags impossible temp, zero qty, and 1125 sdt artifact.
+    plaus = screen_answer_plausibility(
+        [
+            {"dish_id": "a", "eval_lang": "id", "fact_type": "ingredient_quantity", "predicted": "1125 sdt"},
+            {"dish_id": "b", "eval_lang": "en", "fact_type": "temp_c", "predicted": "10 C"},
+            {"dish_id": "c", "eval_lang": "en", "fact_type": "temp_c", "predicted": "180 C"},
+            {"dish_id": "d", "eval_lang": "id", "fact_type": "cook_time", "predicted": "0 menit"},
+        ],
+        field="predicted",
+    )
+    assert plaus["flagged_count"] == 3
+    assert "above_max_sdt" in plaus["by_reason"]
+    assert "below_min_c" in plaus["by_reason"]
+    assert "nonpositive_menit" in plaus["by_reason"]
+
+    # Routing inspect_routing includes (eval_lang, fact_type) cross-tab.
+    tok = ByteTokenizer()
+    cfg = ModelConfig(
+        n_layers=3, ffn_hidden=32, vocab_size=tok.vocab_size,
+        context_length=32, d_model=16, n_heads=2, head_dim=8,
+        routed_layers=(2,), n_experts=3, top_k=2, expert_hidden=16,
+        router_type="learned",
+    )
+    torch.manual_seed(0)
+    model = TransformerLM(cfg)
+    probes = (
+        SyntheticEvalProbe(0, "Kale", "dev_seen", 1, "en", "en", "ingredient_a", "Q: A? ", "velbean"),
+        SyntheticEvalProbe(1, "Kelm", "dev_seen", 4, "id", "id", "temp_c", "T: S? ", "180 C"),
+    )
+    r = inspect_routing(model, tok, probes)
+    assert set(r["by_lang_and_fact_type"]) == {"en:ingredient_a", "id:temp_c"}

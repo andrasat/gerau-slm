@@ -445,7 +445,7 @@ def test_p5_p6_natural_fact_consensus_and_pretrain_packing():
     # Conflicting cook_time (45 vs 30 -> 50% agreement) MUST be discarded; agreeing 250 gram tepung ketan kept.
     assert not any(f.fact_type == "cook_time" and f.family_id == "fam_klepon" for f in train_facts)
     assert any(
-        f.fact_type == "ingredient_quantity" and f.normalized_answer == "250 gram"
+        f.fact_type == "ingredient_quantity" and f.normalized_answer == "250 g"
         for f in train_facts
     )
 
@@ -881,3 +881,149 @@ def test_p6_pretrain_validation_errors():
             token_budget=33,
             seed=0,
         )
+
+
+# ---------------------------------------------------------------------------
+# T4 regression suite (review B1-B6, B10)
+# ---------------------------------------------------------------------------
+
+
+def test_t4_b1_b2_b6_ingredient_first_no_double_norm_and_filters():
+    """B1 ingredient-first ID lines, B2 1 1/8 sdt, B6 ranges/parens/prep time."""
+    id_recipe = _doc(
+        "id_sambal_matah",
+        "Resep:Sambal Matah",
+        "Resep:Sambal Matah\n"
+        "Bahan\n"
+        "Bawang merah 50 gram\n"
+        "Cabai rawit merah 10 gram\n"
+        "Serai 3 batang\n"
+        "Daun Jeruk 6 lembar\n"
+        "1 1/8 sdt garam\n"
+        "25-50 gr tapioka\n",
+        lang="id",
+        kind="recipe",
+        source="wikimedia_idwikibooks",
+    )
+    en_recipe = _doc(
+        "en_cake",
+        "Simple Sponge Cake",
+        "Simple Sponge Cake\n"
+        "Prep time: 15 minutes\n"
+        "Cook time: 35 minutes\n"
+        "Ingredients:\n"
+        "2 cups (480 ml) milk\n"
+        "2 3/8 kg flour\n"
+        "1 to 2 tbsp sugar\n",
+        lang="en",
+        kind="recipe",
+        source="gossminn_wikibooks_cookbook",
+    )
+    splits = {
+        "train_sft": [id_recipe, en_recipe],
+        "dev_seen": [],
+        "test_seen": [],
+        "dev_unseen": [],
+        "test_unseen": [],
+    }
+    fmap = {id_recipe.doc_id: "fam_sambal", en_recipe.doc_id: "fam_cake"}
+    facts_by_split, _ = extract_natural_facts(splits, fmap, seed=0)
+    facts = facts_by_split["train_sft"]
+
+    by_subj = {(f.lang, f.fact_type, f.subject): f.normalized_answer for f in facts}
+    # B1: ingredient-first Indonesian lines bind to their own ingredient, never next line.
+    assert by_subj[("id", "ingredient_quantity", "bawang merah")] == "50 g"
+    assert by_subj[("id", "ingredient_quantity", "cabai rawit merah")] == "10 g"
+    assert by_subj[("id", "ingredient_quantity", "serai")] == "3 batang"
+    assert by_subj[("id", "ingredient_quantity", "daun jeruk")] == "6 lembar"
+    # B2: 1 1/8 sdt must stay 1.125 sdt (never double-normalized to 1125 sdt).
+    assert by_subj[("id", "ingredient_quantity", "garam")] == "1.125 sdt"
+    assert by_subj[("en", "ingredient_quantity", "flour")] == "2.375 kg"
+    # B6: ranges skipped ("25-50 gr tapioka", "1 to 2 tbsp sugar"),
+    # parenthesized conversion skipped ("(480 ml)"), and Prep time excluded.
+    assert ("id", "ingredient_quantity", "tapioka") not in by_subj
+    assert ("en", "ingredient_quantity", "sugar") not in by_subj
+    assert by_subj[("en", "ingredient_quantity", "milk")] == "2 cup"
+    assert by_subj[("en", "cook_time", "")] == "35 minutes"
+
+
+def test_t4_b3_b4_b5_roman_aliases_cross_kind_voting_and_ngram_decontam():
+    """B3 Roman/alias/cross-kind grouping, B4 per-doc voting, B5 n-gram decontam."""
+    # B3: Roman numerals & EN<->ID aliases share canonical family_key.
+    assert normalize_family_key("Coq au Vin I") == normalize_family_key("Coq au Vin II") == "coq au vin"
+    assert normalize_family_key("Egg Noodles IV") == normalize_family_key("Egg Noodles I") == "egg noodles"
+    assert normalize_family_key("Fried Rice") == normalize_family_key("Resep: Nasi Goreng") == "nasi goreng"
+    assert normalize_family_key("Beef Rendang") == normalize_family_key("Rendang Sapi") == "rendang"
+
+    # Cross-kind grouping: general article "Rendang" merges with recipe "Resep: Rendang".
+    d_recipe = _doc("r1", "Resep: Rendang Sapi", "Resep Rendang\n500 gram daging sapi", lang="id", kind="recipe")
+    d_general = _doc("g1", "Beef Rendang", "Beef Rendang is a traditional Indonesian dish.", lang="en", kind="general")
+    d_var = _doc("r2", "Rendang I", "Rendang\n500 gr daging sapi\n500 g daging sapi", lang="id", kind="recipe")
+    d_other = _doc("r3", "Rendang II", "Rendang\n300 gram daging sapi", lang="id", kind="recipe")
+
+    deduped, fmap = deduplicate_and_group_families([d_recipe, d_general, d_var, d_other])
+    assert len({fmap[d.doc_id] for d in deduped}) == 1
+
+    # B4: per-document voting prevents r2 (mentioning 500 g twice) from out-voting r3 (300 g).
+    splits_vote = {
+        "train_sft": [d_var, d_other],
+        "dev_seen": [],
+        "test_seen": [],
+        "dev_unseen": [],
+        "test_unseen": [],
+    }
+    facts_tie, stats_tie = extract_natural_facts(splits_vote, fmap, min_consensus=0.80, min_support=2, seed=0)
+    assert facts_tie["train_sft"] == []
+    assert stats_tie["ambiguous_discarded"] == 1
+
+    # Agreeing 2-doc cluster passes min_support=2 with multi_doc_agreement_ceiling == 1.0.
+    splits_agree = {
+        "train_sft": [d_recipe, d_var],
+        "dev_seen": [],
+        "test_seen": [],
+        "dev_unseen": [],
+        "test_unseen": [],
+    }
+    facts_ok, stats_ok = extract_natural_facts(splits_agree, fmap, min_consensus=0.80, min_support=2, seed=0)
+    assert len(facts_ok["train_sft"]) == 1
+    assert facts_ok["train_sft"][0].support_docs == 2
+    assert facts_ok["train_sft"][0].normalized_answer == "500 g"
+    assert stats_ok["multi_doc_facts_kept"] == 1
+    assert stats_ok["singleton_facts_kept"] == 0
+    assert stats_ok["multi_doc_agreement_ceiling"] == pytest.approx(1.0)
+
+    # B5: n-gram decontamination catches a short eval item embedded inside a long seen article.
+    seen_doc = _doc(
+        "seen_art",
+        "Kitchen History",
+        "Long general article about Indonesian cooking techniques. "
+        "How many grams of galangal are required for traditional soto kudus recipe today? "
+        "More text follows after the embedded sentence.",
+        lang="en",
+        kind="general",
+    )
+    unseen_doc = _doc("unseen_art", "Unrelated Dish", "Completely distinct unseen text.", lang="en", kind="recipe")
+    fmap_d = {seen_doc.doc_id: "f_seen", unseen_doc.doc_id: "f_unseen"}
+    splits_d = {
+        "train_sft": [seen_doc],
+        "dev_seen": [],
+        "test_seen": [],
+        "dev_unseen": [unseen_doc],
+        "test_unseen": [],
+    }
+    decontam_hit = check_split_decontamination(
+        splits_d,
+        fmap_d,
+        eval_texts=["How many grams of galangal are required for traditional soto kudus recipe today?"],
+        ngram_n=8,
+    )
+    assert decontam_hit["clean"] is False
+    assert decontam_hit["eval_overlap_count"] == 1
+    decontam_clean = check_split_decontamination(
+        splits_d,
+        fmap_d,
+        eval_texts=["How many minutes to simmer purple dragonfruit soup?"],
+        ngram_n=8,
+    )
+    assert decontam_clean["clean"] is True
+    assert decontam_clean["eval_overlap_count"] == 0

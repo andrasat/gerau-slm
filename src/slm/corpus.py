@@ -95,7 +95,62 @@ _FAMILY_VERSION_RE = re.compile(
     r"part|bagian|ep|episode|no|nomor|number)\s*\.?\s*\d+(?:\.\d+)?$"
 )
 _FAMILY_DASH_VERSION_RE = re.compile(r"\s*[-–—]\s*v?\d+(?:\.\d+)?$")
+# Review B3: strip Wikibooks trailing Roman-numeral variant suffixes (I..X)
+# when preceded by a dish name, e.g. "Coq au Vin II" -> "coq au vin".
+_FAMILY_ROMAN_SUFFIX_RE = re.compile(
+    r"(?<=\S)\s+(?:ix|iv|viii|vii|vi|iii|ii|i|v|x)$"
+)
 _TRAILING_PUNCTUATION = " \t\r\n.,;:!?~-–—_/\\()[]"
+
+# Review B3: curated EN <-> ID dish alias map so translated titles share a
+# single canonical family key and cannot split across Train/Seen/Unseen.
+_DISH_ALIAS_MAP: dict[str, str] = {
+    "fried rice": "nasi goreng",
+    "indonesian fried rice": "nasi goreng",
+    "fried noodles": "mie goreng",
+    "mi goreng": "mie goreng",
+    "indonesian fried noodles": "mie goreng",
+    "chicken soup": "sop ayam",
+    "sup ayam": "sop ayam",
+    "chicken satay": "sate ayam",
+    "satay ayam": "sate ayam",
+    "beef rendang": "rendang",
+    "rendang sapi": "rendang",
+    "rendang daging": "rendang",
+    "gado-gado": "gado gado",
+    "oxtail soup": "sop buntut",
+    "sup buntut": "sop buntut",
+    "peanut sauce": "bumbu kacang",
+    "saus kacang": "bumbu kacang",
+    "spring roll": "lumpia",
+    "spring rolls": "lumpia",
+    "meatball soup": "bakso",
+    "yellow rice": "nasi kuning",
+    "coconut rice": "nasi uduk",
+    "banana fritters": "pisang goreng",
+    "fried banana": "pisang goreng",
+    "sweet martabak": "martabak manis",
+    "terang bulan": "martabak manis",
+    "fried chicken": "ayam goreng",
+    "grilled chicken": "ayam bakar",
+    "grilled fish": "ikan bakar",
+    "fried fish": "ikan goreng",
+    "chicken curry": "kari ayam",
+    "fish cake": "pempek",
+    "stir fried water spinach": "tumis kangkung",
+    "cah kangkung": "tumis kangkung",
+    "green chili sauce": "sambal hijau",
+    "sambal ijo": "sambal hijau",
+    "raw chili relish": "sambal matah",
+    "prawn crackers": "kerupuk udang",
+    "shrimp crackers": "kerupuk udang",
+    "coconut milk": "santan",
+    "mung bean porridge": "bubur kacang hijau",
+    "chicken porridge": "bubur ayam",
+    "chicken soto": "soto ayam",
+    "beef soto": "soto daging",
+    "braised beef": "semur daging",
+}
 
 
 @dataclass(frozen=True)
@@ -157,7 +212,10 @@ def normalize_family_key(title: str) -> str:
         key = key.rstrip(_TRAILING_PUNCTUATION).strip()
         key = _FAMILY_VERSION_RE.sub("", key)
         key = _FAMILY_DASH_VERSION_RE.sub("", key)
+        key = _FAMILY_ROMAN_SUFFIX_RE.sub("", key)
         key = _WS_RE.sub(" ", key).strip()
+        if key in _DISH_ALIAS_MAP:
+            key = _DISH_ALIAS_MAP[key]
 
     if not key:
         return fallback
@@ -328,13 +386,16 @@ def deduplicate_and_group_families(
 
     uf = _UnionFind(len(deduped))
 
-    # Union docs sharing a family key. Recipes group across languages by
-    # ("recipe", family_key) so EN/ID translations of one dish never split
-    # across Seen/Unseen; other docs group within (lang, kind).
+    # Union docs sharing a family key. Recipes group across languages AND across
+    # kind on equal non-empty family_key (review B3) so a general encyclopedia
+    # article and a recipe for the same dish never split across Seen/Unseen.
+    recipe_family_keys = {
+        doc.family_key for doc in deduped if doc.kind == "recipe" and doc.family_key
+    }
     first_by_family_key: dict[tuple[str, ...], int] = {}
     for idx, doc in enumerate(deduped):
-        if doc.kind == "recipe" and doc.family_key:
-            key: tuple[str, ...] = ("recipe", doc.family_key)
+        if doc.family_key and doc.family_key in recipe_family_keys:
+            key: tuple[str, ...] = ("dish", doc.family_key)
         else:
             key = (doc.lang, doc.kind, doc.family_key)
         first = first_by_family_key.get(key)
@@ -566,17 +627,24 @@ def _normalized_text_variants(text: str, *, lang: str | None = None) -> set[str]
     return variants
 
 
+def _word_tokens(text: str) -> list[str]:
+    return re.findall(r"[a-z0-9]+(?:\.[0-9]+)?", text.lower())
+
+
 def check_split_decontamination(
     splits: dict[str, Sequence[NaturalDoc]],
     family_map: dict[str, str],
     eval_texts: Sequence[str] = (),
+    *,
+    ngram_n: int = 8,
 ) -> dict[str, Any]:
     """Check splits for family/hash overlap and evaluation-text leakage.
 
-    Counts pairwise shared family IDs, cross-lingual recipe family keys, and
-    text hashes across all split pairs, and detects eval texts whose raw
-    SHA-256 or normalized text matches a doc in ``train_sft``, ``dev_seen``,
-    or ``test_seen``. Raises ``ValueError`` if any doc is missing from
+    Counts pairwise shared family IDs, cross-lingual/cross-kind dish family
+    keys, and text hashes across all split pairs, and detects eval texts
+    leaking into ``train_sft``, ``dev_seen``, or ``test_seen`` via exact
+    SHA-256, exact normalized text, or n-gram / contiguous token overlap
+    (review B5). Raises ``ValueError`` if any doc is missing from
     ``family_map``.
     """
     if eval_texts is None or isinstance(eval_texts, (str, bytes, bytearray)):
@@ -585,16 +653,23 @@ def check_split_decontamination(
             f"got {type(eval_texts).__name__}"
         )
     try:
-        iter(eval_texts)
+        eval_text_list = list(eval_texts)
     except TypeError as exc:
         raise ValueError(
             "eval_texts must be an iterable of str, "
             f"got {type(eval_texts).__name__}"
         ) from exc
+    ngram_n = _require_positive_int("ngram_n", ngram_n)
 
     split_names = [s for s in NATURAL_SPLITS if s in splits]
     split_names.extend(s for s in splits if s not in split_names)
 
+    all_recipe_keys = {
+        doc.family_key
+        for name in split_names
+        for doc in splits[name]
+        if doc.kind == "recipe" and doc.family_key
+    }
     families_by_split: dict[str, set[str]] = {}
     hashes_by_split: dict[str, set[str]] = {}
     recipe_keys_by_split: dict[str, set[str]] = {}
@@ -610,7 +685,7 @@ def check_split_decontamination(
                     f"family_map missing family_id for {doc.doc_id!r}"
                 )
             split_families.add(family_map[doc.doc_id])
-            if doc.kind == "recipe" and doc.family_key:
+            if doc.family_key and doc.family_key in all_recipe_keys:
                 split_recipe_keys.add(doc.family_key)
         families_by_split[name] = split_families
         recipe_keys_by_split[name] = split_recipe_keys
@@ -635,14 +710,23 @@ def check_split_decontamination(
 
     seen_hashes: set[str] = set()
     seen_normalized: set[str] = set()
+    seen_ngrams: set[tuple[str, ...]] = set()
+    seen_token_strings: list[str] = []
     for doc in seen_docs:
         seen_hashes.add(doc.text_sha256)
-        seen_normalized.update(
-            _normalized_text_variants(doc.text, lang=doc.lang)
-        )
+        doc_variants = _normalized_text_variants(doc.text, lang=doc.lang)
+        seen_normalized.update(doc_variants)
+        if eval_text_list:
+            for variant in doc_variants:
+                words = _word_tokens(variant)
+                if words:
+                    seen_token_strings.append(" " + " ".join(words) + " ")
+                if len(words) >= ngram_n:
+                    for idx in range(len(words) - ngram_n + 1):
+                        seen_ngrams.add(tuple(words[idx : idx + ngram_n]))
 
     eval_overlap_count = 0
-    for eval_text in eval_texts:
+    for eval_text in eval_text_list:
         if not isinstance(eval_text, str):
             raise ValueError(
                 f"eval_texts entries must be str, got {type(eval_text).__name__}"
@@ -652,6 +736,23 @@ def check_split_decontamination(
             continue
         variants = _normalized_text_variants(eval_text)
         if any(variant in seen_normalized for variant in variants):
+            eval_overlap_count += 1
+            continue
+        leaked = False
+        for variant in variants:
+            words = _word_tokens(variant)
+            if len(words) >= ngram_n:
+                for idx in range(len(words) - ngram_n + 1):
+                    if tuple(words[idx : idx + ngram_n]) in seen_ngrams:
+                        leaked = True
+                        break
+            elif len(words) >= 4:
+                needle = " " + " ".join(words) + " "
+                if any(needle in hay for hay in seen_token_strings):
+                    leaked = True
+            if leaked:
+                break
+        if leaked:
             eval_overlap_count += 1
 
     return {
@@ -665,6 +766,8 @@ def check_split_decontamination(
         "recipe_family_key_overlap_count": recipe_family_key_overlap_count,
         "hash_overlap_count": hash_overlap_count,
         "eval_overlap_count": eval_overlap_count,
+        "eval_texts_checked": len(eval_text_list),
+        "ngram_n": ngram_n,
     }
 
 
@@ -687,6 +790,7 @@ class NaturalFact:
     answer: str
     normalized_answer: str
     split: str
+    support_docs: int = 1
 
 
 @dataclass(frozen=True)
@@ -737,9 +841,14 @@ _ID_COOK_TIME_RE = re.compile(
     r"(?P<unit>menit|jam)\b",
     re.IGNORECASE,
 )
+# Review B6: exclude "Prep time:" / "Preparation time:" so prep time is never mislabeled as cook_time.
+_EN_PREP_TIME_LINE_RE = re.compile(
+    r"\b(?:prep|preparation|chill|rest|marinat\w*|soak|stand)[ \t]+time[ \t]*:",
+    re.IGNORECASE,
+)
 _EN_COOK_TIME_RE = re.compile(
-    r"\b(?:Time|Cooking[ \t]+time|Cook[ \t]+time|Prep(?:[ \t]+time)?|"
-    r"Baking(?:[ \t]+time)?)[ \t]*:[ \t]*(?P<qty>\d+(?:[.,]\d+)?)[ \t]*"
+    r"\b(?:Time|Cooking[ \t]+time|Cook[ \t]+time|"
+    r"Baking(?:[ \t]+time)?|Bake[ \t]+time)[ \t]*:[ \t]*(?P<qty>\d+(?:[.,]\d+)?)[ \t]*"
     r"(?P<unit>minutes?|mins?|hours?|hrs?)\b",
     re.IGNORECASE,
 )
@@ -751,6 +860,68 @@ _EN_ORIGIN_RE = re.compile(
     r"\b(?:Origin|Region)[ \t]*:[ \t]*(?P<region>[A-Za-z0-9][A-Za-z0-9 /\-]*)",
     re.IGNORECASE,
 )
+_RANGE_PREFIX_RE = re.compile(
+    r"(?:\d+(?:[.,]\d+)?|\d+/\d+|[" + _VULGAR_FRACTION_CLASS + r"])"
+    r"[ \t]*(?:[-–—]|to\b|sampai\b|hingga\b)[ \t]*$",
+    re.IGNORECASE,
+)
+_LEADING_BULLET_RE = re.compile(r"^[ \t]*(?:[-*•–—]|\d+[.)])[ \t]+")
+_EXTRACT_UNIT_CANONICAL: dict[str, str] = {
+    "sendok teh": "sdt",
+    "sdt": "sdt",
+    "sendok makan": "sdm",
+    "sdm": "sdm",
+    "tablespoon": "tbsp",
+    "tablespoons": "tbsp",
+    "tbsp": "tbsp",
+    "teaspoon": "tsp",
+    "teaspoons": "tsp",
+    "tsp": "tsp",
+    "gram": "g",
+    "grams": "g",
+    "gr": "g",
+    "g": "g",
+    "kg": "kg",
+    "ml": "ml",
+    "liter": "l",
+    "l": "l",
+    "cup": "cup",
+    "cups": "cup",
+    "ounce": "oz",
+    "ounces": "oz",
+    "oz": "oz",
+    "pound": "lb",
+    "pounds": "lb",
+    "lb": "lb",
+    "slice": "slice",
+    "slices": "slice",
+    "butir": "butir",
+    "buah": "buah",
+    "siung": "siung",
+    "lembar": "lembar",
+    "batang": "batang",
+    "potong": "potong",
+}
+_UNIT_PLAUSIBLE_MAX: dict[str, float] = {
+    "sdt": 50.0,
+    "sdm": 50.0,
+    "tsp": 50.0,
+    "tbsp": 50.0,
+    "cup": 50.0,
+    "kg": 50.0,
+    "l": 50.0,
+    "lb": 50.0,
+    "oz": 500.0,
+    "g": 20000.0,
+    "ml": 20000.0,
+    "butir": 100.0,
+    "buah": 100.0,
+    "siung": 100.0,
+    "lembar": 100.0,
+    "batang": 100.0,
+    "potong": 100.0,
+    "slice": 100.0,
+}
 
 
 @dataclass(frozen=True)
@@ -781,6 +952,8 @@ def _clean_ingredient_subject(raw_tail: str) -> str:
     newline = raw_tail.find("\n")
     if newline != -1:
         raw_tail = raw_tail[:newline]
+    # Review B6: skip leading parenthesized conversion, e.g. "2 cups (480 ml) milk" -> "milk".
+    raw_tail = re.sub(r"^[ \t]*\([^)]*\)[ \t]*", "", raw_tail)
     keyword_match = _SUBJECT_STOP_KEYWORD_RE.search(raw_tail)
     if keyword_match:
         raw_tail = raw_tail[: keyword_match.start()]
@@ -802,76 +975,202 @@ def _clean_ingredient_subject(raw_tail: str) -> str:
     return subject
 
 
+def _canonicalize_extract_unit(unit_raw: str) -> str:
+    cleaned = _WS_RE.sub(" ", unit_raw.strip().lower())
+    return _EXTRACT_UNIT_CANONICAL.get(cleaned, cleaned)
+
+
+def _is_plausible_quantity(qty_str: str, unit: str) -> bool:
+    try:
+        val = float(qty_str)
+    except ValueError:
+        return False
+    if not math.isfinite(val) or val <= 0.0:
+        return False
+    hi = _UNIT_PLAUSIBLE_MAX.get(unit)
+    if hi is not None and val > hi:
+        return False
+    return True
+
+
+def _inside_parentheses(line: str, pos: int) -> bool:
+    """Return True if ``pos`` sits inside an unclosed ``( ... )`` span (review B6)."""
+    depth = 0
+    for ch in line[:pos]:
+        if ch == "(":
+            depth += 1
+        elif ch == ")" and depth > 0:
+            depth -= 1
+    return depth > 0
+
+
+def _clean_ingredient_head(raw_head: str) -> str:
+    """Extract an ingredient subject placed BEFORE a quantity on one line (review B1)."""
+    # Strip leading bullets, section headers ("Bahan:"), or prior clauses.
+    head = _LEADING_BULLET_RE.sub("", raw_head)
+    # Keep only text after the last stop keyword or delimiter.
+    last_cut = 0
+    for m in _SUBJECT_STOP_KEYWORD_RE.finditer(head):
+        last_cut = max(last_cut, m.end())
+    for m in _SUBJECT_DELIMITER_RE.finditer(head):
+        last_cut = max(last_cut, m.end())
+    head = head[last_cut:]
+    head = _LEADING_BULLET_RE.sub("", head)
+    head = _WS_RE.sub(" ", head).strip().strip(".,;:-–—'\"")
+    head = head.lower()
+    if not 2 <= len(head) <= 40:
+        return ""
+    if not re.fullmatch(r"[a-zà-ÿ][a-zà-ÿ' -]*", head):
+        return ""
+    # Reject lone section headers or non-ingredient words.
+    if head in {
+        "bahan",
+        "bahan-bahan",
+        "bumbu",
+        "bumbu halus",
+        "ingredients",
+        "directions",
+        "instructions",
+        "langkah",
+        "cara membuat",
+        "cara memasak",
+        "waktu",
+        "asal",
+        "kategori",
+        "resep",
+        "note",
+        "notes",
+        "catatan",
+        "tips",
+        "optional",
+        "approx",
+        "about",
+        "around",
+        "sekitar",
+        "kurang lebih",
+    }:
+        return ""
+    return head
+
+
 def _extract_doc_candidates(doc: NaturalDoc) -> list[_FactCandidate]:
     candidates: list[_FactCandidate] = []
     text = doc.text
     lang = doc.lang
 
     cook_re = _ID_COOK_TIME_RE if lang == "id" else _EN_COOK_TIME_RE
-    cook_match = cook_re.search(text)
-    if cook_match:
-        qty = normalize_quantity_text(cook_match.group("qty"), lang=lang)
-        unit_raw = cook_match.group("unit").lower()
-        if unit_raw == "menit":
-            answer = f"{qty} menit"
-        elif unit_raw == "jam":
-            answer = f"{qty} jam"
-        elif unit_raw.startswith("hour") or unit_raw.startswith("hr"):
-            answer = f"{qty} hours"
-        else:
-            answer = f"{qty} minutes"
-        normalized_answer = normalize_quantity_text(answer, lang=lang)
-        candidates.append(
-            _FactCandidate(
-                fact_type="cook_time",
-                subject="",
-                answer=answer,
-                normalized_answer=normalized_answer,
-                dish=doc.title,
-                source=doc.source,
-                doc_id=doc.doc_id,
-                lang=lang,
-            )
-        )
+    for line in text.splitlines():
+        if lang == "en" and _EN_PREP_TIME_LINE_RE.search(line):
+            continue
+        cook_match = cook_re.search(line)
+        if cook_match:
+            qty = normalize_quantity_text(cook_match.group("qty"), lang=lang)
+            unit_raw = cook_match.group("unit").lower()
+            if unit_raw == "menit":
+                unit_canon = "menit"
+                max_ok = 1440.0
+            elif unit_raw == "jam":
+                unit_canon = "jam"
+                max_ok = 24.0
+            elif unit_raw.startswith("hour") or unit_raw.startswith("hr"):
+                unit_canon = "hours"
+                max_ok = 24.0
+            else:
+                unit_canon = "minutes"
+                max_ok = 1440.0
+            try:
+                qval = float(qty)
+            except ValueError:
+                qval = -1.0
+            if 0.0 < qval <= max_ok:
+                # Review B2: build normalized_answer once; never double-normalize.
+                answer = f"{qty} {unit_canon}"
+                candidates.append(
+                    _FactCandidate(
+                        fact_type="cook_time",
+                        subject="",
+                        answer=answer,
+                        normalized_answer=answer,
+                        dish=doc.title,
+                        source=doc.source,
+                        doc_id=doc.doc_id,
+                        lang=lang,
+                    )
+                )
+                break
 
     origin_re = _ID_ORIGIN_RE if lang == "id" else _EN_ORIGIN_RE
-    origin_match = origin_re.search(text)
-    if origin_match:
-        region = _WS_RE.sub(" ", origin_match.group("region")).strip(" .;,-")
-        if 2 <= len(region) <= 40 and any(ch.isalpha() for ch in region):
+    for line in text.splitlines():
+        origin_match = origin_re.search(line)
+        if origin_match:
+            raw_region = origin_match.group("region")
+            kw = _SUBJECT_STOP_KEYWORD_RE.search(raw_region)
+            if kw:
+                raw_region = raw_region[: kw.start()]
+            # Also stop at uncolonized "Bahan-bahan" / "Bahan" headings on single-line text.
+            raw_region = re.split(
+                r"(?i)\b(?:bahan(?:-bahan)?|langkah|cara\s+membuat|ingredients?)\b",
+                raw_region,
+                maxsplit=1,
+            )[0]
+            region = _WS_RE.sub(" ", raw_region).strip(" .;,-")
+            if 2 <= len(region) <= 40 and any(ch.isalpha() for ch in region):
+                candidates.append(
+                    _FactCandidate(
+                        fact_type="origin_region",
+                        subject="",
+                        answer=region,
+                        normalized_answer=region.lower(),
+                        dish=doc.title,
+                        source=doc.source,
+                        doc_id=doc.doc_id,
+                        lang=lang,
+                    )
+                )
+                break
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        matches = list(_MEASURE_RE.finditer(line))
+        if not matches:
+            continue
+        for idx, match in enumerate(matches):
+            # Review B6: skip parenthesized conversions like "2 cups (480 mL)"
+            # and range upper bounds like "25-50 gr tapioka".
+            if _inside_parentheses(line, match.start()):
+                continue
+            if _RANGE_PREFIX_RE.search(line[: match.start()]):
+                continue
+            qty = normalize_quantity_text(match.group("qty"), lang=lang)
+            unit = _canonicalize_extract_unit(match.group("unit"))
+            if not _is_plausible_quantity(qty, unit):
+                continue
+
+            # Review B1: try quantity-first tail first; if empty/non-subject,
+            # fall back to ingredient-first head on the SAME line only.
+            subject = _clean_ingredient_subject(line[match.end() :])
+            if not subject:
+                prev_end = matches[idx - 1].end() if idx > 0 else 0
+                subject = _clean_ingredient_head(line[prev_end : match.start()])
+            if not subject:
+                continue
+
+            # Review B2: never re-run normalize_quantity_text on already-normalized qty.
+            answer = f"{qty} {unit}"
             candidates.append(
                 _FactCandidate(
-                    fact_type="origin_region",
-                    subject="",
-                    answer=region,
-                    normalized_answer=normalize_quantity_text(region, lang=lang),
+                    fact_type="ingredient_quantity",
+                    subject=subject,
+                    answer=answer,
+                    normalized_answer=answer,
                     dish=doc.title,
                     source=doc.source,
                     doc_id=doc.doc_id,
                     lang=lang,
                 )
             )
-
-    for match in _MEASURE_RE.finditer(text):
-        subject = _clean_ingredient_subject(text[match.end() :])
-        if not subject:
-            continue
-        qty = normalize_quantity_text(match.group("qty"), lang=lang)
-        unit = _WS_RE.sub(" ", match.group("unit").lower())
-        answer = f"{qty} {unit}"
-        normalized_answer = normalize_quantity_text(answer, lang=lang)
-        candidates.append(
-            _FactCandidate(
-                fact_type="ingredient_quantity",
-                subject=subject,
-                answer=answer,
-                normalized_answer=normalized_answer,
-                dish=doc.title,
-                source=doc.source,
-                doc_id=doc.doc_id,
-                lang=lang,
-            )
-        )
 
     return candidates
 
@@ -881,15 +1180,18 @@ def extract_natural_facts(
     family_map: dict[str, str],
     *,
     min_consensus: float = 0.80,
+    min_support: int = 1,
     max_train_facts: int = 1000,
     seed: int = 0,
 ) -> tuple[dict[str, list[NaturalFact]], dict[str, Any]]:
     """Extract consensus facts from structured recipe docs per family/language.
 
     Candidate facts are clustered by ``(split, family_id, lang, fact_type,
-    subject_norm)`` and retained only when the most frequent normalized answer
-    reaches ``min_consensus`` and is a strict unique majority. Train+SFT facts
-    are deterministically capped at ``max_train_facts``.
+    subject_norm)``. Each document casts at most one vote per cluster (its
+    internal strict majority answer, preventing one repetitive doc from
+    out-voting another — review B4). Clusters are retained only when
+    supporting distinct documents ``>= min_support``, agreement
+    ``>= min_consensus``, and the winning answer is a strict unique majority.
     """
     if (
         isinstance(min_consensus, bool)
@@ -901,6 +1203,7 @@ def extract_natural_facts(
             f"min_consensus must be in [0.5, 1.0], got {min_consensus!r}"
         )
     min_consensus_f = float(min_consensus)
+    min_support = _require_positive_int("min_support", min_support)
     max_train_facts = _require_positive_int("max_train_facts", max_train_facts)
     seed = _require_nonnegative_int("seed", seed)
 
@@ -936,31 +1239,60 @@ def extract_natural_facts(
         split: [] for split in split_names
     }
     consensus_kept = 0
+    singleton_facts_kept = 0
+    multi_doc_facts_kept = 0
     ambiguous_discarded = 0
+    below_min_support_discarded = 0
     kept_agreements: list[float] = []
+    multi_doc_agreements: list[float] = []
 
     for key in sorted(clusters):
         split, family_id, lang, fact_type, subject = key
         members = clusters[key]
-        answer_counts = Counter(c.normalized_answer for c in members)
+
+        # Review B4: per-document voting (at most 1 vote per doc_id).
+        by_doc: dict[str, list[_FactCandidate]] = {}
+        for cand in members:
+            by_doc.setdefault(cand.doc_id, []).append(cand)
+
+        doc_votes: list[tuple[str, _FactCandidate]] = []
+        internal_conflict_docs = 0
+        for doc_id in sorted(by_doc):
+            doc_cands = by_doc[doc_id]
+            counts = Counter(c.normalized_answer for c in doc_cands)
+            ranked_doc = sorted(
+                counts.items(), key=lambda item: (-item[1], item[0])
+            )
+            if len(ranked_doc) > 1 and ranked_doc[0][1] == ranked_doc[1][1]:
+                internal_conflict_docs += 1
+                continue
+            win_ans = ranked_doc[0][0]
+            rep = next(c for c in doc_cands if c.normalized_answer == win_ans)
+            doc_votes.append((win_ans, rep))
+
+        total_docs = len(by_doc)
+        if total_docs < min_support:
+            below_min_support_discarded += 1
+            continue
+        if not doc_votes:
+            ambiguous_discarded += 1
+            continue
+
+        answer_counts = Counter(ans for ans, _ in doc_votes)
         ranked = sorted(
             answer_counts.items(), key=lambda item: (-item[1], item[0])
         )
         top_answer, top_count = ranked[0]
         second_count = ranked[1][1] if len(ranked) > 1 else 0
-        total_count = len(members)
-        agreement = top_count / total_count
-        unique_majority = top_count > second_count or total_count == 1
+        # Denominator includes any internally conflicting docs in this cluster.
+        agreement = top_count / total_docs
+        unique_majority = top_count > second_count or total_docs == 1
         if agreement < min_consensus_f or not unique_majority:
             ambiguous_discarded += 1
             continue
 
         winners = sorted(
-            (
-                c
-                for c in members
-                if c.normalized_answer == top_answer
-            ),
+            (rep for ans, rep in doc_votes if ans == top_answer),
             key=lambda c: (c.source, c.doc_id),
         )
         representative = winners[0]
@@ -980,10 +1312,16 @@ def extract_natural_facts(
                 answer=representative.answer,
                 normalized_answer=top_answer,
                 split=split,
+                support_docs=total_docs,
             )
         )
         consensus_kept += 1
         kept_agreements.append(agreement)
+        if total_docs >= 2:
+            multi_doc_facts_kept += 1
+            multi_doc_agreements.append(agreement)
+        else:
+            singleton_facts_kept += 1
 
     for split in list(facts_by_split):
         facts_by_split[split].sort(key=lambda f: f.fact_id)
@@ -1001,16 +1339,25 @@ def extract_natural_facts(
         "candidates_extracted": candidates_extracted,
         "clusters_total": len(clusters),
         "consensus_kept": consensus_kept,
+        "singleton_facts_kept": singleton_facts_kept,
+        "multi_doc_facts_kept": multi_doc_facts_kept,
         "ambiguous_discarded": ambiguous_discarded,
+        "below_min_support_discarded": below_min_support_discarded,
         "oracle_agreement_ceiling": (
             sum(kept_agreements) / len(kept_agreements)
             if kept_agreements
+            else 0.0
+        ),
+        "multi_doc_agreement_ceiling": (
+            sum(multi_doc_agreements) / len(multi_doc_agreements)
+            if multi_doc_agreements
             else 0.0
         ),
         "counts_by_split": {
             split: len(facts) for split, facts in facts_by_split.items()
         },
         "min_consensus": min_consensus_f,
+        "min_support": min_support,
         "max_train_facts": max_train_facts,
         "seed": seed,
     }
