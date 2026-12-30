@@ -72,7 +72,7 @@ Weighted chance floor: `0.0317`.
 ## 5. Key Diagnostic Conclusions (L0, seed-0 screen)
 
 1. **Primary storage bottleneck is under-exposure (`occ < 32–64`), NOT parameter capacity:**
-   - `Dense-Small` (`1.65M` non-embedding params) stores **`1,200` facts at `90.6%` overall (`100%` matched/bilingual, `71.9%` cross-lingual)** at `64` occurrences, and `2,400` facts at `72.9%` at `32` occurrences.
+   - `Dense-Small` (`4,721,920` non-embedding params, per `runs[].params`) scored **`90.6%` pre-SFT direct completion (`100%` matched/bilingual, `71.9%` cross-lingual)** at a load of `1,200` facts and `64` occurrences, and `72.9%` at `2,400` facts and `32` occurrences.
    - Holding exposure at `16` occurrences while cutting load 16× (`Stage 1B: 75 vs 1,200` dishes) gives only a modest `+10.9 pp` pre-SFT (`+9.4 pp` post-SFT) direct-completion lift and `+2.1 pp` cloze lift (CI crosses zero), whereas raising exposure `16 → 64–128` raises direct completion by **`+73–74 pp`** (`17.7% → 90.6–91.7%`).
    - In frozen Phase 1 Step 5/7 (`4M` tokens), half of `dev_seen` dishes had only `1–8` occurrences and the maximum was `32` — sitting right below/on the exposure knee.
 2. **Even when facts ARE stored (`91.7%`), there is a massive Knowledge-to-QA Extraction Gap (`91.7% → 14.6% cloze / 8.9% gen`):**

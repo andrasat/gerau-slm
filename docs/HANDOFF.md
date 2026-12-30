@@ -49,6 +49,8 @@ Learn the whole SLM stack by building a cooking-focused bilingual (English + Ind
 
 ## Next workflow step
 
+Before choosing the next experiment, read the [2026-12-30 research assessment](reviews/2026-12-30-research-assessment.md). It explains the gap between direct completion and QA, the limits of the routing evidence, and suggested controls. These are advisory recommendations, not changes to the approved plan.
+
 1. Plan §6 review — done 2026-12-27 (approved with amendments; deferred items in plan §6.8).
 2. Step 0 — done 2026-12-27: scaffold + Python 3.12 uv venv, `slm.config` (validation, param counting), example tests + spec-first property suite (`tests/spec_config.py`, P1–P7 incl. CrossHair backend), falsification pass found and fixed real validation defects (record: `docs/experiments/2026-12-27-step0-config-verification.md`).
 3. Step 1 — done 2026-12-27: `slm.tokenizer`, `slm.model`, `slm.data`, `slm.train`, `scripts/overfit_test.py`, spec-first suites (`tests/spec_{tokenizer,model,data,train}.py`) hardened by falsifier + reviewer passes (`169 passed`); Step 1 L0 overfit/copy runs hit 120/120 held-out paraphrase recall and 32/32 copy exact match on seeds 0–1 (record: `docs/experiments/2026-12-27-step1-overfit-verification.md`). `google/gemini-4-hydrogen#high` confirmed as orchestrator.
