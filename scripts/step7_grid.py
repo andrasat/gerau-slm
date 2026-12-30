@@ -74,7 +74,7 @@ if str(SCRIPT_DIR) not in sys.path:
 import step5_dense_eval as step5  # noqa: E402
 import step6_bm25_rag as step6  # noqa: E402
 
-from slm.config import count_params, router_params, routed  # noqa: E402
+from slm.config import ModelConfig, count_params, router_params, routed  # noqa: E402
 from slm.corpus import NATURAL_SPLITS, deduplicate_and_group_families  # noqa: E402
 from slm.data import generate_synthetic_corpus  # noqa: E402
 from slm.eval import (  # noqa: E402
@@ -195,6 +195,7 @@ class EffectiveArgs:
     smoke: bool
     resume: bool
     eval_dishes_per_bucket: int
+    report_only: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -310,6 +311,15 @@ def _build_parser() -> argparse.ArgumentParser:
             "lr_tuning.json."
         ),
     )
+    parser.add_argument(
+        "--report-only",
+        action="store_true",
+        help=(
+            "Dev phase only: skip training/tuning, require all completed routed "
+            "runs on disk with verified checkpoint SHA-256 hashes, run oracle_all_gold "
+            "and seed-0 checkpoint re-eval, and assemble the stage report."
+        ),
+    )
     return parser
 
 
@@ -377,6 +387,9 @@ def _resolve_effective_args(
         if value < min_tokens:
             parser.error(f"{name} must be >= {min_tokens} (one full batch)")
     variants = _parse_variants(parser, args.variants)
+    report_only = bool(args.report_only)
+    if report_only and (args.phase != "dev" or smoke):
+        parser.error("--report-only is only allowed with --phase dev (non-smoke)")
     return EffectiveArgs(
         stage=args.stage,
         phase=args.phase,
@@ -393,6 +406,7 @@ def _resolve_effective_args(
         smoke=smoke,
         resume=bool(args.resume),
         eval_dishes_per_bucket=eval_dishes_per_bucket,
+        report_only=report_only,
     )
 
 
@@ -2499,7 +2513,11 @@ def _load_step5_dense_dev(
             f"expected {tokenizer_sha256!r}"
         )
     expected_cfg = param_table["variants"][variant]["model_config"]
-    if summary.get("model_config") != expected_cfg:
+    got_cfg = summary.get("model_config")
+    if (
+        not isinstance(got_cfg, dict)
+        or ModelConfig(**got_cfg) != ModelConfig(**expected_cfg)
+    ):
         raise RuntimeError(
             f"Step 5 model_config mismatch at {summary_path}"
         )
@@ -3592,20 +3610,110 @@ def run_dev_stage(
                     "run Step 6 first or pass --step6-dir (or use --smoke)"
                 )
 
-    # 2. Routed training & seed-0 LR tuning (shared protocol with Step 5).
-    tuning_by_variant = _train_routed_stage(
-        stage=stage,
-        data=data,
-        tokenizer=tokenizer,
-        tokenizer_sha256=tokenizer_sha256,
-        eff=eff,
-        stage_dir=stage_dir,
-        static_signature=static_signature,
-        pretrain_steps=pretrain_steps,
-        tune_steps=tune_steps,
-        sft_total_steps=sft_total_steps,
-        param_table=param_table,
-    )
+    # 2. Routed training & seed-0 LR tuning (or strict --report-only load).
+    if eff.report_only:
+        tuning_by_variant: dict[str, Any] = {}
+        expected_non_code_sig = {
+            k: v
+            for k, v in static_signature.items()
+            if k != "source_code_sha256"
+        }
+        for variant in eff.variants:
+            variant_dir = stage_dir / variant
+            tuning_path = variant_dir / "lr_tuning.json"
+            if not tuning_path.is_file():
+                raise FileNotFoundError(
+                    f"--report-only: missing lr_tuning.json at {tuning_path}"
+                )
+            cached = step5._read_json(tuning_path)
+            if not isinstance(cached, dict) or not isinstance(
+                cached.get("pretrain"), dict
+            ) or not isinstance(cached.get("sft"), dict):
+                raise RuntimeError(
+                    f"--report-only: incomplete lr_tuning.json at {tuning_path}"
+                )
+            tuning_by_variant[variant] = {
+                "pretrain": cached["pretrain"],
+                "sft": cached["sft"],
+            }
+            for seed in eff.seeds:
+                run_dir = variant_dir / f"seed_{seed}"
+                if not _is_completed_run(run_dir):
+                    raise RuntimeError(
+                        f"--report-only: missing or corrupt routed run at {run_dir}"
+                    )
+                summary = step5._read_json(run_dir / "run_summary.json")
+                got_sig = summary.get("static_signature")
+                if not isinstance(got_sig, dict):
+                    raise RuntimeError(
+                        f"--report-only: missing static_signature in {run_dir}/run_summary.json"
+                    )
+                got_non_code_sig = {
+                    k: v
+                    for k, v in got_sig.items()
+                    if k != "source_code_sha256"
+                }
+                if got_non_code_sig != expected_non_code_sig:
+                    mismatched = sorted(
+                        k
+                        for k in set(got_non_code_sig) | set(expected_non_code_sig)
+                        if got_non_code_sig.get(k) != expected_non_code_sig.get(k)
+                    )
+                    raise RuntimeError(
+                        f"--report-only: static_signature mismatch for "
+                        f"{stage}/{variant}/seed_{seed} (keys={mismatched})"
+                    )
+        _log(
+            f"[report-only] validated all {len(eff.variants) * len(eff.seeds)} "
+            f"completed routed runs (checkpoint SHA-256 + protocol signatures)"
+        )
+    else:
+        # Fail fast on Step 5/6 reuse validation before spending hours training.
+        if not eff.smoke:
+            for variant in DENSE_VARIANTS:
+                for seed in eff.seeds:
+                    _load_step5_dense_dev(
+                        stage=stage,
+                        variant=variant,
+                        seed=seed,
+                        eff=eff,
+                        output_dir=output_dir,
+                        data=data,
+                        param_table=param_table,
+                        tokenizer_sha256=tokenizer_sha256,
+                        pretrain_steps=pretrain_steps,
+                    )
+            for seed in eff.seeds:
+                step5_s = step5._read_json(
+                    _artifact_paths(
+                        "dense_small", stage, seed, eff, output_dir
+                    )[1]
+                )
+                step5_pre_sha = (step5_s.get("pretrain") or {}).get(
+                    "ckpt_sha256"
+                )
+                _load_step6_bm25_dev(
+                    stage=stage,
+                    seed=seed,
+                    eff=eff,
+                    output_dir=output_dir,
+                    data=data,
+                    tokenizer_sha256=tokenizer_sha256,
+                    step5_dense_small_pretrain_sha256=step5_pre_sha,
+                )
+        tuning_by_variant = _train_routed_stage(
+            stage=stage,
+            data=data,
+            tokenizer=tokenizer,
+            tokenizer_sha256=tokenizer_sha256,
+            eff=eff,
+            stage_dir=stage_dir,
+            static_signature=static_signature,
+            pretrain_steps=pretrain_steps,
+            tune_steps=tune_steps,
+            sft_total_steps=sft_total_steps,
+            param_table=param_table,
+        )
 
     # 3. Normalize results for all six variants x seeds.
     norm: dict[str, dict[int, dict[str, Any]]] = {}
