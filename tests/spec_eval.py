@@ -1217,3 +1217,93 @@ def test_p8_prior_adjusted_metrics_plausibility_and_routing_crosstab():
     )
     r = inspect_routing(model, tok, probes)
     assert set(r["by_lang_and_fact_type"]) == {"en:ingredient_a", "id:temp_c"}
+
+
+def test_t4b_h1_h2_m4_reference_firewall_b2_decimal_and_plausibility():
+    """T4b H1 external reference firewall, H2 B2 decimal prediction preservation, M4 plausibility."""
+    from slm.eval import compute_prior_adjusted_metrics, screen_answer_plausibility
+    from slm.rag import _normalize_for_match, contains_normalized_answer
+
+    # H1: reference_predictions must never fall back to fitting on eval recs.
+    ref = [
+        {"eval_lang": "en", "fact_type": "ingredient_quantity", "expected": "1 cup"}
+        for _ in range(10)
+    ]
+    eval_recs = [
+        {"eval_lang": "en", "fact_type": "ingredient_quantity", "expected": "2 cup", "predicted": "2 cup", "correct": True},
+        {"eval_lang": "id", "fact_type": "origin_region", "expected": "Jawa", "predicted": "Jawa", "correct": True},
+    ]
+    res = compute_prior_adjusted_metrics(
+        eval_recs, reference_predictions=ref, min_macro_slice_n=1
+    )
+    assert res["by_lang_and_fact_type"]["en:ingredient_quantity"]["majority_answer"] == "1 cup"
+    assert res["by_lang_and_fact_type"]["en:ingredient_quantity"]["reference_slice_missing"] is False
+    id_slice = res["by_lang_and_fact_type"]["id:origin_region"]
+    assert id_slice["majority_answer"] is None
+    assert id_slice["lift_over_majority"] is None
+    assert id_slice["reference_slice_missing"] is True
+
+    # L2: reject str/bytes for reference_predictions and tolerate None values.
+    with pytest.raises(ValueError):
+        compute_prior_adjusted_metrics(eval_recs, reference_predictions="bad")
+    res_none = compute_prior_adjusted_metrics(
+        [{"eval_lang": "en", "fact_type": "ingredient_quantity", "expected": None, "predicted": None, "correct": False}],
+        min_macro_slice_n=1,
+    )
+    assert res_none["total"] == 1
+    assert "included_slices" in res_none["balanced_macro"]
+    assert "lift_over_majority" in res_none["balanced_macro"]
+
+    # H2: B2 decimal preservation in RAG matching (lang="id": "1.125 sdt" must NOT become "1125 sdt").
+    assert _normalize_for_match("1.125 sdt", "id", is_answer=True) == "1.125 sdt"
+    chunk_norm = _normalize_for_match("Tambahkan 1 1/8 sendok teh garam.", "id")
+    assert contains_normalized_answer(chunk_norm, _normalize_for_match("1.125 sdt", "id", is_answer=True))
+
+    # M4: "1 c" (cup) on ingredient_quantity must NOT be flagged as below_min_c,
+    # "180 -200 C" must NOT be flagged as negative temp, and Indonesian units are screened.
+    plaus = screen_answer_plausibility(
+        [
+            {"dish_id": "1", "eval_lang": "en", "fact_type": "ingredient_quantity", "predicted": "1 c"},
+            {"dish_id": "2", "eval_lang": "en", "fact_type": "temp_c", "predicted": "180 -200 C"},
+            {"dish_id": "3", "eval_lang": "id", "fact_type": "ingredient_quantity", "predicted": "250 butir"},
+            {"dish_id": "4", "eval_lang": "en", "fact_type": "temp_c", "predicted": "10 degrees celsius"},
+        ],
+        field="predicted",
+    )
+    assert plaus["flagged_count"] == 2
+    assert "above_max_butir" in plaus["by_reason"]
+    assert "below_min_c" in plaus["by_reason"]
+    flagged_ids = {s["dish_id"] for s in plaus["samples"]}
+    assert flagged_ids == {"3", "4"}
+
+
+@given(
+    n_correct=st.integers(min_value=0, max_value=20),
+    n_wrong=st.integers(min_value=0, max_value=20),
+)
+@settings(max_examples=40, deadline=None)
+def test_p9_prior_adjusted_metrics_invariants_l2(n_correct: int, n_wrong: int):
+    """L2 Hypothesis property: prior-adjusted counts, bounds, and lift identity."""
+    from slm.eval import compute_prior_adjusted_metrics
+
+    total = n_correct + n_wrong
+    if total == 0:
+        return
+    preds = [
+        {
+            "eval_lang": "en",
+            "fact_type": "ingredient_quantity",
+            "expected": "1 cup",
+            "predicted": "1 cup" if i < n_correct else "2 cup",
+            "correct": i < n_correct,
+        }
+        for i in range(total)
+    ]
+    res = compute_prior_adjusted_metrics(preds, min_macro_slice_n=1)
+    assert res["total"] == total
+    assert 0.0 <= res["overall_acc"] <= 1.0
+    assert 0.0 <= res["overall_majority_baseline_acc"] <= 1.0
+    assert res["overall_lift_over_majority"] == pytest.approx(
+        res["overall_acc"] - res["overall_majority_baseline_acc"]
+    )
+

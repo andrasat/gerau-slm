@@ -51,6 +51,8 @@ _UNIT_CANONICAL_COMMON: dict[str, str] = {
     "deg c": "c",
     "degrees c": "c",
     "degree c": "c",
+    "degrees celsius": "c",
+    "degree celsius": "c",
     "derajat c": "c",
     "derajat celsius": "c",
     "derajat celcius": "c",
@@ -60,6 +62,8 @@ _UNIT_CANONICAL_COMMON: dict[str, str] = {
     "deg f": "f",
     "degrees f": "f",
     "degree f": "f",
+    "degrees fahrenheit": "f",
+    "degree fahrenheit": "f",
     "derajat f": "f",
     "fahrenheit": "f",
     "g": "g",
@@ -82,6 +86,41 @@ _UNIT_CANONICAL_COMMON: dict[str, str] = {
     "liters": "l",
     "litre": "l",
     "litres": "l",
+    "tsp": "tsp",
+    "tsps": "tsp",
+    "teaspoon": "tsp",
+    "teaspoons": "tsp",
+    "tbsp": "tbsp",
+    "tbsps": "tbsp",
+    "tablespoon": "tbsp",
+    "tablespoons": "tbsp",
+    "cup": "cup",
+    "cups": "cup",
+    "oz": "oz",
+    "ounce": "oz",
+    "ounces": "oz",
+    "lb": "lb",
+    "lbs": "lb",
+    "pound": "lb",
+    "pounds": "lb",
+    "slice": "slice",
+    "slices": "slice",
+    "sdt": "sdt",
+    "sendok teh": "sdt",
+    "sdm": "sdm",
+    "sendok makan": "sdm",
+    "bh": "buah",
+    "buah": "buah",
+    "btr": "butir",
+    "butir": "butir",
+    "lbr": "lembar",
+    "lembar": "lembar",
+    "btg": "batang",
+    "batang": "batang",
+    "siung": "siung",
+    "potong": "potong",
+    "gelas": "gelas",
+    "cangkir": "cangkir",
 }
 _UNIT_CANONICAL_BY_LANG: dict[str, dict[str, str]] = {
     "en": {
@@ -90,31 +129,19 @@ _UNIT_CANONICAL_BY_LANG: dict[str, dict[str, str]] = {
         "mins": "minutes",
         "minute": "minutes",
         "minutes": "minutes",
+        "mnt": "menit",
+        "menit": "menit",
         "hr": "hours",
         "hrs": "hours",
         "hour": "hours",
         "hours": "hours",
+        "jam": "jam",
         "sec": "seconds",
         "secs": "seconds",
         "second": "seconds",
         "seconds": "seconds",
-        "tsp": "tsp",
-        "tsps": "tsp",
-        "teaspoon": "tsp",
-        "teaspoons": "tsp",
-        "tbsp": "tbsp",
-        "tbsps": "tbsp",
-        "tablespoon": "tbsp",
-        "tablespoons": "tbsp",
-        "cup": "cup",
-        "cups": "cup",
-        "oz": "oz",
-        "ounce": "oz",
-        "ounces": "oz",
-        "lb": "lb",
-        "lbs": "lb",
-        "pound": "lb",
-        "pounds": "lb",
+        "dtk": "detik",
+        "detik": "detik",
     },
     "id": {
         **_UNIT_CANONICAL_COMMON,
@@ -122,24 +149,19 @@ _UNIT_CANONICAL_BY_LANG: dict[str, dict[str, str]] = {
         "menit": "menit",
         "min": "menit",
         "mins": "menit",
+        "minute": "minutes",
+        "minutes": "minutes",
         "jam": "jam",
+        "hr": "hours",
+        "hrs": "hours",
+        "hour": "hours",
+        "hours": "hours",
         "dtk": "detik",
         "detik": "detik",
-        "sdt": "sdt",
-        "sendok teh": "sdt",
-        "sdm": "sdm",
-        "sendok makan": "sdm",
-        "bh": "buah",
-        "buah": "buah",
-        "btr": "butir",
-        "butir": "butir",
-        "lbr": "lembar",
-        "lembar": "lembar",
-        "btg": "batang",
-        "batang": "batang",
-        "siung": "siung",
-        "gelas": "gelas",
-        "cangkir": "cangkir",
+        "sec": "seconds",
+        "secs": "seconds",
+        "second": "seconds",
+        "seconds": "seconds",
     },
 }
 
@@ -538,7 +560,13 @@ def _score_qa_probe(
         expected_norm = normalize_answer(norm_existing, lang=probe.eval_lang)
     else:
         expected_norm = _normalize_qa_answer(probe.answer, probe.eval_lang)
-    correct = _normalize_qa_answer(predicted, probe.eval_lang) == expected_norm
+    # Review H2: avoid corrupting an already-normalized decimal prediction
+    # (e.g. "1.125 sdt" in lang="id") via Indonesian thousands-separator regex.
+    pred_direct = normalize_answer(predicted, lang=probe.eval_lang)
+    correct = (
+        pred_direct == expected_norm
+        or _normalize_qa_answer(predicted, probe.eval_lang) == expected_norm
+    )
     return _make_record(probe, predicted, correct)
 
 
@@ -1135,9 +1163,13 @@ def build_frozen_eval_manifest(
 # ---------------------------------------------------------------------------
 
 _PLAUSIBILITY_QTY_RE = re.compile(
-    r"(?<![a-z0-9.])(-?\d+(?:\.\d+)?)\s*"
-    r"(c|f|sdt|sdm|tsp|tbsp|cup|kg|l|lb|oz|g|ml|minutes|menit|hours|jam)\b",
+    r"(?<![a-z0-9.])(?<!\d[ \t])(-?\d+(?:\.\d+)?)\s*"
+    r"(c|f|sdt|sdm|tsp|tbsp|cup|kg|l|lb|oz|g|ml|butir|buah|siung|lembar|"
+    r"batang|potong|slice|gelas|cangkir|minutes|menit|hours|jam|seconds|detik)\b",
     re.IGNORECASE,
+)
+_EXPLICIT_TEMP_RE = re.compile(
+    r"(?:°|deg(?:rees?)?|derajat|cel[sc]ius|fahrenheit)", re.IGNORECASE
 )
 _PLAUSIBILITY_LIMITS: dict[str, tuple[float, float]] = {
     "c": (50.0, 320.0),
@@ -1153,10 +1185,21 @@ _PLAUSIBILITY_LIMITS: dict[str, tuple[float, float]] = {
     "oz": (1e-6, 500.0),
     "g": (1e-6, 20000.0),
     "ml": (1e-6, 20000.0),
+    "butir": (1e-6, 100.0),
+    "buah": (1e-6, 100.0),
+    "siung": (1e-6, 100.0),
+    "lembar": (1e-6, 100.0),
+    "batang": (1e-6, 100.0),
+    "potong": (1e-6, 100.0),
+    "slice": (1e-6, 100.0),
+    "gelas": (1e-6, 50.0),
+    "cangkir": (1e-6, 50.0),
     "minutes": (1e-6, 1440.0),
     "menit": (1e-6, 1440.0),
     "hours": (1e-6, 24.0),
     "jam": (1e-6, 24.0),
+    "seconds": (1e-6, 86400.0),
+    "detik": (1e-6, 86400.0),
 }
 
 
@@ -1165,31 +1208,34 @@ def compute_prior_adjusted_metrics(
     *,
     reference_predictions: Sequence[Mapping[str, Any]] | None = None,
     top_k_frequent: int = 20,
-    min_macro_slice_n: int = 20,
+    min_macro_slice_n: int = 10,
 ) -> dict[str, Any]:
     """Compute SPEC-NAT-GOLD-1 prior-adjusted, long-tail, and macro metrics.
 
     Prevents majority-class guessing (e.g. predicting ``1 cup`` on 40%+ of EN
-    ingredient probes) from masking genuine recall.
+    ingredient probes) from masking genuine recall. When
+    ``reference_predictions`` is supplied, majority baselines and top-K sets
+    are fit strictly on ``reference_predictions`` (never falling back to
+    fitting on ``predictions`` — review H1).
     """
     if isinstance(predictions, (str, bytes, bytearray)):
         raise ValueError("predictions must be a sequence of mappings")
+    if isinstance(reference_predictions, (str, bytes, bytearray)):
+        raise ValueError("reference_predictions must be a sequence of mappings or None")
     pred_list = list(predictions)
     top_k_frequent = _require_int("top_k_frequent", top_k_frequent, minimum=1)
     min_macro_slice_n = _require_int(
         "min_macro_slice_n", min_macro_slice_n, minimum=1
     )
-    ref_list = (
-        list(reference_predictions)
-        if reference_predictions is not None
-        else pred_list
-    )
+    has_external_ref = reference_predictions is not None
+    ref_list = list(reference_predictions) if has_external_ref else pred_list
 
     def _norm_rec(rec: Mapping[str, Any], field: str) -> str:
         lang = str(rec.get("eval_lang", "en"))
         if lang not in _UNIT_CANONICAL_BY_LANG:
             lang = "en"
-        raw = str(rec.get(field, ""))
+        val = rec.get(field)
+        raw = "" if val is None else str(val)
         return normalize_answer(raw, lang=lang)
 
     # Reference majority answer per (eval_lang, fact_type) slice and global top-K.
@@ -1216,6 +1262,7 @@ def compute_prior_adjusted_metrics(
     slices_out: dict[str, dict[str, Any]] = {}
     macro_accs: list[float] = []
     macro_maj_accs: list[float] = []
+    macro_slices_included: list[str] = []
     overall_majority_hits = 0
 
     for skey in sorted(by_slice_recs):
@@ -1231,17 +1278,23 @@ def compute_prior_adjusted_metrics(
 
         ref_counts = ref_by_slice.get(skey)
         if ref_counts:
-            maj_answer = sorted(
+            maj_answer: str | None = sorted(
                 ref_counts.items(), key=lambda kv: (-kv[1], kv[0])
             )[0][0]
+            maj_hits = sum(
+                1 for r in recs if _norm_rec(r, "expected") == maj_answer
+            )
+            overall_majority_hits += maj_hits
+            maj_acc = maj_hits / n if n else 0.0
+            lift_val: float | None = acc - maj_acc
+            ref_missing = False
         else:
-            local_counts = Counter(_norm_rec(r, "expected") for r in recs)
-            maj_answer = sorted(
-                local_counts.items(), key=lambda kv: (-kv[1], kv[0])
-            )[0][0]
-        maj_hits = sum(1 for r in recs if _norm_rec(r, "expected") == maj_answer)
-        overall_majority_hits += maj_hits
-        maj_acc = maj_hits / n if n else 0.0
+            # Review H1: never fit majority baseline on evaluation recs when an
+            # external reference set was provided.
+            maj_answer = None
+            maj_acc = 0.0
+            lift_val = None
+            ref_missing = True
 
         slices_out[skey] = {
             "total": n,
@@ -1249,13 +1302,15 @@ def compute_prior_adjusted_metrics(
             "acc": acc,
             "majority_answer": maj_answer,
             "majority_baseline_acc": maj_acc,
-            "lift_over_majority": acc - maj_acc,
+            "lift_over_majority": lift_val,
+            "reference_slice_missing": ref_missing,
             "top1_predicted": top1_pred,
             "top1_predicted_share": top1_pred_count / n if n else 0.0,
         }
         if n >= min_macro_slice_n:
             macro_accs.append(acc)
             macro_maj_accs.append(maj_acc)
+            macro_slices_included.append(skey)
 
     long_tail_recs = [
         r for r in pred_list if _norm_rec(r, "expected") not in top_k_answers
@@ -1267,6 +1322,10 @@ def compute_prior_adjusted_metrics(
     overall_correct = sum(1 for r in pred_list if bool(r.get("correct")))
     overall_acc = overall_correct / total if total else 0.0
     overall_maj_acc = overall_majority_hits / total if total else 0.0
+    macro_acc_val = sum(macro_accs) / len(macro_accs) if macro_accs else 0.0
+    macro_maj_val = (
+        sum(macro_maj_accs) / len(macro_maj_accs) if macro_maj_accs else 0.0
+    )
 
     return {
         "total": total,
@@ -1282,12 +1341,10 @@ def compute_prior_adjusted_metrics(
         "balanced_macro": {
             "min_slice_n": min_macro_slice_n,
             "slices_included": len(macro_accs),
-            "acc": sum(macro_accs) / len(macro_accs) if macro_accs else 0.0,
-            "majority_baseline_acc": (
-                sum(macro_maj_accs) / len(macro_maj_accs)
-                if macro_maj_accs
-                else 0.0
-            ),
+            "included_slices": macro_slices_included,
+            "acc": macro_acc_val,
+            "majority_baseline_acc": macro_maj_val,
+            "lift_over_majority": macro_acc_val - macro_maj_val,
         },
         "by_lang_and_fact_type": slices_out,
     }
@@ -1315,12 +1372,22 @@ def screen_answer_plausibility(
         lang = str(rec.get("eval_lang", "en"))
         if lang not in _UNIT_CANONICAL_BY_LANG:
             lang = "en"
-        raw = str(rec.get(field, ""))
+        val_raw = rec.get(field)
+        raw = "" if val_raw is None else str(val_raw)
+        fact_type = str(rec.get("fact_type", ""))
         norm = normalize_answer(raw, lang=lang)
         reasons: list[str] = []
         for match in _PLAUSIBILITY_QTY_RE.finditer(norm):
             val = float(match.group(1))
             unit = match.group(2).lower()
+            # Review M4: bare "1 c" on ingredient_quantity means "1 cup", not
+            # "1 degree Celsius", unless temperature wording/symbol is explicit.
+            if (
+                unit in ("c", "f")
+                and fact_type == "ingredient_quantity"
+                and not _EXPLICIT_TEMP_RE.search(raw)
+            ):
+                continue
             lo, hi = _PLAUSIBILITY_LIMITS[unit]
             if val <= 0.0:
                 reasons.append(f"nonpositive_{unit}")
@@ -1337,7 +1404,7 @@ def screen_answer_plausibility(
                     {
                         "index": idx,
                         "dish_id": rec.get("dish_id"),
-                        "fact_type": rec.get("fact_type"),
+                        "fact_type": fact_type,
                         "eval_lang": lang,
                         "value": raw,
                         "reasons": sorted(set(reasons)),

@@ -870,12 +870,13 @@ def evaluate_generative_with_eos(
                 if eos_emitted:
                     new_ids = new_ids[: new_ids.index(tokenizer.eos_id)]
                 predicted = tokenizer.decode(new_ids)
-                pred_norm = normalize_answer(
-                    normalize_quantity_text(predicted, lang=probe.eval_lang),
-                    lang=probe.eval_lang,
-                )
                 exp_norm = normalize_answer(
                     normalize_quantity_text(probe.answer, lang=probe.eval_lang),
+                    lang=probe.eval_lang,
+                )
+                pred_direct = normalize_answer(predicted, lang=probe.eval_lang)
+                pred_norm = normalize_answer(
+                    normalize_quantity_text(predicted, lang=probe.eval_lang),
                     lang=probe.eval_lang,
                 )
                 records.append(
@@ -887,7 +888,7 @@ def evaluate_generative_with_eos(
                         "exposure_bucket": probe.exposure_bucket,
                         "expected": probe.answer,
                         "predicted": predicted,
-                        "correct": pred_norm == exp_norm,
+                        "correct": (pred_direct == exp_norm or pred_norm == exp_norm),
                         "eos_emitted": eos_emitted,
                     }
                 )

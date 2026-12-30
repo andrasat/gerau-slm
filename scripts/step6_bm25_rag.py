@@ -360,10 +360,13 @@ def _resolve_effective_args(
 # ---------------------------------------------------------------------------
 
 
-def _normalize_for_match(text: str, lang: str) -> str:
-    return normalize_answer(
-        normalize_quantity_text(text, lang=lang), lang=lang
-    )
+def _normalize_for_match(
+    text: str, lang: str, *, is_answer: bool = False
+) -> str:
+    """Delegate to ``slm.rag._normalize_for_match`` (B2/H2 decimal-safe)."""
+    from slm.rag import _normalize_for_match as _rag_normalize_for_match
+
+    return _rag_normalize_for_match(text, lang, is_answer=is_answer)
 
 
 def _effective_qa_prompt(prompt: str, tokenizer: Any) -> str:
@@ -550,7 +553,11 @@ def _build_seen_only_docs(
             if doc.doc_id in unseen_doc_ids:
                 excluded += 1
                 continue
-            if permitted and "rag_seen_only" not in permitted.get(doc.source, set()):
+            if doc.source not in permitted:
+                raise RuntimeError(
+                    f"unregistered source {doc.source!r} in natural split {split!r}"
+                )
+            if "rag_seen_only" not in permitted[doc.source]:
                 excluded_by_permitted_uses += 1
                 continue
             docs.append(
@@ -597,7 +604,7 @@ def _choose_gold_position(
 ) -> int:
     if not gold_positions:
         raise RuntimeError("oracle context requires a gold family chunk in index")
-    answer_norm = _normalize_for_match(answer, lang)
+    answer_norm = _normalize_for_match(answer, lang, is_answer=True)
     matching = [
         pos
         for pos in gold_positions
@@ -1645,7 +1652,7 @@ def _run_seed(
             "active_non_embedding": params.active_non_embedding,
         },
         "tokenizer": {
-            "path": str(step5.TOKENIZER_PATH),
+            "path": str(step5.tokenizer_path_for_stage(stage)),
             "vocab_size": tokenizer.vocab_size,
             "sha256": tokenizer_sha256,
         },
@@ -2088,7 +2095,7 @@ def _build_stage_report(
                 else None
             ),
             "tokenizer": {
-                "path": str(step5.TOKENIZER_PATH),
+                "path": str(step5.tokenizer_path_for_stage(stage)),
                 "vocab_size": tokenizer.vocab_size,
                 "sha256": tokenizer_sha256,
             },
@@ -2581,7 +2588,11 @@ def _build_meta(
         "step5_dir": str(eff.step5_dir),
         "output_dir": str(eff.output_dir),
         "tokenizer": {
-            "path": str(step5.TOKENIZER_PATH),
+            "path": str(
+                step5.tokenizer_path_for_stage(
+                    "natural" if eff.stage == "natural" else "synthetic"
+                )
+            ),
             "vocab_size": tokenizer.vocab_size,
             "sha256": tokenizer_sha256,
         },
@@ -2605,13 +2616,25 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     eff = _resolve_effective_args(parser, args)
 
-    tokenizer = step5._load_tokenizer()
-    tokenizer_sha256 = step5._sha256_file(step5.TOKENIZER_PATH)
     corpus = generate_synthetic_corpus(seed=0)
 
     run_synthetic = eff.stage in ("synthetic", "all")
     run_natural = eff.stage in ("natural", "all")
     bundle = step5.build_natural_bundle() if run_natural else None
+
+    stage_tokenizers: dict[str, tuple[ByteBPETokenizer, str]] = {}
+    if run_synthetic:
+        stage_tokenizers["synthetic"] = (
+            step5._load_tokenizer("synthetic"),
+            step5._sha256_file(step5.tokenizer_path_for_stage("synthetic")),
+        )
+    if run_natural:
+        stage_tokenizers["natural"] = (
+            step5._load_tokenizer("natural"),
+            step5._sha256_file(step5.tokenizer_path_for_stage("natural")),
+        )
+    primary_stage = "synthetic" if run_synthetic else "natural"
+    primary_tok, primary_tok_sha = stage_tokenizers[primary_stage]
 
     output_dir = eff.output_dir
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -2628,8 +2651,8 @@ def main(argv: list[str] | None = None) -> int:
 
     meta = _build_meta(
         eff=eff,
-        tokenizer=tokenizer,
-        tokenizer_sha256=tokenizer_sha256,
+        tokenizer=primary_tok,
+        tokenizer_sha256=primary_tok_sha,
     )
 
     exit_code = 0
@@ -2638,6 +2661,7 @@ def main(argv: list[str] | None = None) -> int:
             continue
         if stage == "natural" and not run_natural:
             continue
+        tokenizer, tokenizer_sha256 = stage_tokenizers[stage]
         step5._log(f"[{stage}] building seen-only BM25 index and controls")
         build = build_stage(
             stage,

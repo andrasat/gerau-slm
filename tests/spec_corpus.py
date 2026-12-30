@@ -1027,3 +1027,156 @@ def test_t4_b3_b4_b5_roman_aliases_cross_kind_voting_and_ngram_decontam():
     )
     assert decontam_clean["clean"] is True
     assert decontam_clean["eval_overlap_count"] == 0
+
+
+def test_t4b_m3_m6_extraction_edges_support_docs_and_aliases():
+    """T4b M3/M6: trailing connectors, Total time, ID modifiers, support_docs=top_count, hyphen alias."""
+    assert (
+        normalize_family_key("Stir-Fried Water Spinach")
+        == normalize_family_key("Tumis Kangkung")
+        == "tumis kangkung"
+    )
+    en_doc = _doc(
+        "en_edges",
+        "Herb Soup",
+        "Herb Soup\n"
+        "Total time: 60 minutes\n"
+        "Prep time: 15 minutes; Cook time: 45 minutes\n"
+        "Ingredients:\n"
+        "1 cup to 2 cups milk\n"
+        "2 tbsp sriracha hot sauce or 1 tbsp chili sauce\n"
+        "3 ounces cheddar cheese\n"
+        "1.5 liters vegetable stock\n",
+        lang="en",
+        kind="recipe",
+    )
+    id_doc = _doc(
+        "id_edges",
+        "Sayur Sup",
+        "Sayur Sup\n"
+        "Bahan:\n"
+        "Wortel 1 buah kecil\n"
+        "Kelapa 1/2 butir diparut\n",
+        lang="id",
+        kind="recipe",
+    )
+    id_doc2 = _doc(
+        "id_edges_2",
+        "Es Sari Kacang",
+        "Es Sari Kacang\n"
+        "Bahan:\n"
+        "- 200 ml santan kental dari 1 butir kelapa\n",
+        lang="id",
+        kind="recipe",
+    )
+    d1 = _doc("d1", "Soto I", "Soto\n200 gram ayam", lang="id", kind="recipe")
+    d2 = _doc("d2", "Soto II", "Soto\n200 gram ayam", lang="id", kind="recipe")
+    d3 = _doc("d3", "Soto III", "Soto\n200 gram ayam", lang="id", kind="recipe")
+    d4 = _doc("d4", "Soto IV", "Soto\n200 gram ayam", lang="id", kind="recipe")
+    d5 = _doc("d5", "Soto V", "Soto\n500 gram ayam", lang="id", kind="recipe")
+
+    fmap = {
+        en_doc.doc_id: "f_en",
+        id_doc.doc_id: "f_id",
+        id_doc2.doc_id: "f_id2",
+        d1.doc_id: "f_soto",
+        d2.doc_id: "f_soto",
+        d3.doc_id: "f_soto",
+        d4.doc_id: "f_soto",
+        d5.doc_id: "f_soto",
+    }
+    splits = {
+        "train_sft": [en_doc, id_doc, id_doc2, d1, d2, d3, d4, d5],
+        "dev_seen": [],
+        "test_seen": [],
+        "dev_unseen": [],
+        "test_unseen": [],
+    }
+    facts_by_split, _ = extract_natural_facts(splits, fmap, min_consensus=0.80, seed=0)
+    facts = facts_by_split["train_sft"]
+    by_key = {(f.family_id, f.lang, f.fact_type, f.subject): f for f in facts}
+
+    # M3: "Total time" ignored; "Prep time: 15 minutes; Cook time: 45 minutes" keeps 45 minutes.
+    assert by_key[("f_en", "en", "cook_time", "")].normalized_answer == "45 minutes"
+    # M3: bogus connector subjects ("to", "or", "dari") rejected / stripped.
+    assert ("f_en", "en", "ingredient_quantity", "to") not in by_key
+    assert ("f_en", "en", "ingredient_quantity", "or") not in by_key
+    assert by_key[("f_en", "en", "ingredient_quantity", "sriracha hot sauce")].normalized_answer == "2 tbsp"
+    assert by_key[("f_en", "en", "ingredient_quantity", "cheddar cheese")].normalized_answer == "3 oz"
+    assert by_key[("f_en", "en", "ingredient_quantity", "vegetable stock")].normalized_answer == "1.5 l"
+    # M3: ID trailing modifiers fall back to ingredient-first head.
+    assert by_key[("f_id", "id", "ingredient_quantity", "wortel")].normalized_answer == "1 buah"
+    assert by_key[("f_id", "id", "ingredient_quantity", "kelapa")].normalized_answer == "0.5 butir"
+    assert by_key[("f_id2", "id", "ingredient_quantity", "santan kental")].normalized_answer == "200 ml"
+    # M6/H5: support_docs records winning-answer top_count (4), not total_docs (5).
+    assert by_key[("f_soto", "id", "ingredient_quantity", "ayam")].support_docs == 4
+    assert by_key[("f_soto", "id", "ingredient_quantity", "ayam")].normalized_answer == "200 g"
+
+
+def test_t4b_m1_m2_h4_script_guards(tmp_path):
+    """T4b M1 Foodista filter, M2 gold template firewall, H4 fail-closed permitted_uses."""
+    import importlib.util
+    import json
+    import sys
+
+    def _load(name: str, rel: str):
+        spec = importlib.util.spec_from_file_location(name, rel)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[name] = mod
+        spec.loader.exec_module(mod)
+        return mod
+
+    step4 = _load("step4_mod", "scripts/step4_prepare_corpus.py")
+    step5 = _load("step5_mod", "scripts/step5_dense_eval.py")
+    audit = _load("audit_mod", "scripts/audit_natural_labels.py")
+
+    # M1: About-without-Ingredients encyclopedia entry rejected by both filter & independent audit.
+    about_page = (
+        "About\n"
+        "Preparation\n"
+        "Garlic is a widely used bulb in global cooking traditions across Europe and Asia.\n"
+        "Store in a cool dry place away from direct sunlight for several weeks."
+    )
+    assert step4._is_foodista_recipe("Garlic", about_page) is False
+    assert audit._independent_foodista_non_recipe_flag(about_page) is True
+
+    real_recipe = (
+        "Garlic Butter Pasta\n"
+        "Ingredients\n"
+        "2 cups dry pasta\n"
+        "3 tbsp unsalted butter\n"
+        "2 cloves garlic, minced\n"
+        "Directions\n"
+        "Boil pasta in salted water until tender, drain well, and stir with melted garlic butter before serving warm."
+    )
+    assert step4._is_foodista_recipe("Garlic Butter Pasta", real_recipe) is True
+    assert audit._independent_foodista_non_recipe_flag(real_recipe) is False
+
+    # M3: NBSP normalization.
+    assert step4._clean_multiline_text("2\u00a0tbsp butter") == "2 tbsp butter"
+
+    # H4: _load_permitted_uses fails closed on missing registry.
+    with pytest.raises(FileNotFoundError):
+        step5._load_permitted_uses(tmp_path / "missing_registry.json")
+
+    # M2: _sample_dev_gold_template never emits sealed test_* probes.
+    dev_doc = _doc("d_dev", "Soup", "Soup\n2 cups water", lang="en", kind="recipe", source="gossminn_wikibooks_cookbook")
+    test_doc = _doc("d_test", "Secret Cake", "Secret Cake\n3 cups sugar", lang="en", kind="recipe", source="common_pile_foodista_filtered")
+    splits = {
+        "train_sft": [],
+        "dev_seen": [dev_doc],
+        "dev_unseen": [],
+        "test_seen": [test_doc],
+        "test_unseen": [],
+    }
+    fmap = {"d_dev": "f_dev", "d_test": "f_test"}
+    templates = json.loads(open("configs/eval_templates_natural.json", encoding="utf-8").read())
+    facts_by_split, _ = extract_natural_facts(splits, fmap, seed=0)
+    _, eval_probes = build_natural_sft_and_eval(facts_by_split, templates, seed=0)
+    gold = audit._sample_dev_gold_template(
+        splits=splits, family_map=fmap, eval_probes=eval_probes, per_lang=5
+    )
+    assert all(r["split"] in ("dev_seen", "dev_unseen") for r in gold)
+    assert all("Secret Cake" not in r["prompt"] for r in gold)
+

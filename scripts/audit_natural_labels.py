@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import random
 import re
 import sys
 from collections import Counter
@@ -88,56 +89,115 @@ def _find_supporting_passage(doc_text: str, subject: str, answer: str) -> str:
     return lines[0][:240] if lines else ""
 
 
+_INDEP_FOODISTA_ABOUT_RE = re.compile(r"(?im)^\s*about\b")
+_INDEP_FOODISTA_ING_RE = re.compile(r"(?im)^\s*ingredients?\b")
+_INDEP_FOODISTA_QTY_RE = re.compile(
+    r"(?i)(?<![\w.,])(?:\d+(?:[.,/]\d+)?|[½¼¾⅓⅔⅛])[ \t]*"
+    r"(?:cups?|tablespoons?|teaspoons?|tbsp|tsp|ounces?|oz|pounds?|lbs?|lb|"
+    r"grams?|gr|kg|ml|liters?|litres?|cloves?|slices?|pinch|cans?|sticks?)\b"
+)
+
+
+def _independent_foodista_non_recipe_flag(text: str) -> bool:
+    """Independent Foodista non-recipe audit heuristic (review M1).
+
+    Does NOT reuse ``step4._is_foodista_recipe``: flags encyclopedia ``About``
+    pages lacking ``Ingredients``, short link stubs (<4 lines or <25 words),
+    or texts with neither an ``Ingredients`` header nor >=2 measured quantities.
+    """
+    has_ing = bool(_INDEP_FOODISTA_ING_RE.search(text))
+    has_about = bool(_INDEP_FOODISTA_ABOUT_RE.search(text))
+    if has_about and not has_ing:
+        return True
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if len(lines) < 4 or len(text.split()) < 25:
+        return True
+    n_qty = len(_INDEP_FOODISTA_QTY_RE.findall(text))
+    if not has_ing and n_qty < 2:
+        return True
+    return False
+
+
 def _sample_dev_gold_template(
     *,
     splits: dict[str, list[NaturalDoc]],
+    family_map: dict[str, str],
     eval_probes: dict[str, tuple[Any, ...]],
     per_lang: int = 100,
+    seed: int = 0,
 ) -> list[dict[str, Any]]:
     """Deterministically sample ``per_lang`` EN + ``per_lang`` ID dev probes.
 
     Strictly restricted to ``dev_seen`` and ``dev_unseen`` — sealed ``test_*``
-    splits are never read.
+    splits are never read. Uses source- and family-stratified shuffled
+    round-robin sampling so no single source or dish family dominates (review M2).
     """
     docs_by_family_lang: dict[tuple[str, str], list[NaturalDoc]] = {}
     for split in ("dev_seen", "dev_unseen"):
         for doc in splits.get(split, ()):
-            # Map by family_key fallback as well as doc_id.
-            docs_by_family_lang.setdefault((doc.doc_id, doc.lang), []).append(doc)
+            fid = family_map.get(doc.doc_id, doc.doc_id)
+            docs_by_family_lang.setdefault((fid, doc.lang), []).append(doc)
 
-    # Collect dev probes grouped by eval_lang and stratified by (split, fact_type).
+    rng = random.Random(seed)
     selected: list[dict[str, Any]] = []
     for lang in ("en", "id"):
-        buckets: dict[tuple[str, str], list[Any]] = {}
+        # Stratify by (split, fact_type, source) and shuffle each bucket.
+        buckets: dict[tuple[str, str, str], list[Any]] = {}
         for split in ("dev_seen", "dev_unseen"):
             for probe in eval_probes.get(split, ()):
-                if probe.eval_lang == lang:
-                    buckets.setdefault((split, probe.fact_type), []).append(probe)
+                if probe.eval_lang != lang:
+                    continue
+                cand_docs = docs_by_family_lang.get((probe.family_id, lang), [])
+                src = cand_docs[0].source if cand_docs else "unknown"
+                buckets.setdefault((split, probe.fact_type, src), []).append(probe)
+
+        for key in sorted(buckets):
+            buckets[key].sort(
+                key=lambda p: (p.split, p.family_id, p.fact_type, p.subject, p.answer)
+            )
+            rng.shuffle(buckets[key])
 
         chosen: list[Any] = []
+        chosen_ids: set[tuple[str, str, str, str, str]] = set()
+        family_use_count: Counter[str] = Counter()
         keys = sorted(buckets)
-        pos = {k: 0 for k in keys}
-        while len(chosen) < per_lang:
-            progressed = False
-            for k in keys:
-                if pos[k] < len(buckets[k]):
-                    chosen.append(buckets[k][pos[k]])
-                    pos[k] += 1
-                    progressed = True
+
+        # Round-robin across (split, fact_type, source) strata, capping family
+        # reuse per pass (max_per_family = 1, then 2, then unlimited if needed).
+        for cap in (1, 2, 100):
+            if len(chosen) >= per_lang:
+                break
+            progressed = True
+            while len(chosen) < per_lang and progressed:
+                progressed = False
+                for k in keys:
+                    for probe in buckets[k]:
+                        pkey = (
+                            probe.split,
+                            probe.family_id,
+                            probe.fact_type,
+                            probe.subject,
+                            probe.answer,
+                        )
+                        if pkey in chosen_ids:
+                            continue
+                        if family_use_count[probe.family_id] >= cap:
+                            continue
+                        chosen.append(probe)
+                        chosen_ids.add(pkey)
+                        family_use_count[probe.family_id] += 1
+                        progressed = True
+                        break
                     if len(chosen) >= per_lang:
                         break
-            if not progressed:
-                break
 
-        # Build quick lookup from family_id to dev docs.
-        doc_by_title: dict[tuple[str, str], NaturalDoc] = {
-            (d.title, d.lang): d
-            for split in ("dev_seen", "dev_unseen")
-            for d in splits.get(split, ())
-        }
         for idx, probe in enumerate(chosen):
-            doc = doc_by_title.get((probe.dish, probe.eval_lang))
+            cand_docs = docs_by_family_lang.get(
+                (probe.family_id, probe.eval_lang), []
+            )
+            doc = cand_docs[0] if cand_docs else None
             doc_id = doc.doc_id if doc is not None else probe.family_id
+            source = doc.source if doc is not None else "unknown"
             passage = (
                 _find_supporting_passage(doc.text, probe.subject, probe.answer)
                 if doc is not None
@@ -148,10 +208,12 @@ def _sample_dev_gold_template(
                     "probe_id": f"{probe.split}:{probe.eval_lang}:{idx:03d}:{probe.family_id}:{probe.fact_type}",
                     "split": probe.split,
                     "eval_lang": probe.eval_lang,
+                    "source": source,
                     "fact_type": probe.fact_type,
                     "subject": probe.subject,
                     "dish": probe.dish,
                     "family_id": probe.family_id,
+                    "support_docs": int(getattr(probe, "support_docs", 1)),
                     "supporting_doc_id": doc_id,
                     "supporting_passage_exact": passage,
                     "prompt": probe.prompt,
@@ -207,7 +269,7 @@ def run_audit(
                     paren_conv_docs += 1
                 if doc.source == "common_pile_foodista_filtered":
                     foodista_total += 1
-                    if not step4._is_foodista_recipe(doc.title, doc.text):
+                    if _independent_foodista_non_recipe_flag(doc.text):
                         foodista_non_recipe += 1
                 if _ROMAN_TITLE_RE.search(doc.title):
                     roman_title_docs += 1
@@ -262,7 +324,15 @@ def run_audit(
             sorted(Counter(p.eval_lang for p in probes).items())
         )
 
-    decontam = check_split_decontamination(splits, family_map)
+    # Review H3: pass real unseen eval prompts + prompt+answer strings to decontamination.
+    unseen_eval_texts: list[str] = []
+    for unseen_split in ("dev_unseen", "test_unseen"):
+        for p in eval_probes.get(unseen_split, ()):
+            unseen_eval_texts.append(p.prompt)
+            unseen_eval_texts.append(f"{p.prompt} {p.answer}")
+    decontam = check_split_decontamination(
+        splits, family_map, eval_texts=unseen_eval_texts
+    )
     family_sizes = Counter(family_map.values())
     singleton_families = sum(1 for c in family_sizes.values() if c == 1)
     multi_doc_families = sum(1 for c in family_sizes.values() if c >= 2)
@@ -303,7 +373,10 @@ def run_audit(
 
     if gold_template_json is not None:
         gold_records = _sample_dev_gold_template(
-            splits=splits, eval_probes=eval_probes, per_lang=100
+            splits=splits,
+            family_map=family_map,
+            eval_probes=eval_probes,
+            per_lang=100,
         )
         gold_template_json.parent.mkdir(parents=True, exist_ok=True)
         step5._write_json(
@@ -316,6 +389,10 @@ def run_audit(
                 "by_lang": dict(
                     sorted(Counter(r["eval_lang"] for r in gold_records).items())
                 ),
+                "by_source": dict(
+                    sorted(Counter(r["source"] for r in gold_records).items())
+                ),
+                "distinct_families": len({r["family_id"] for r in gold_records}),
                 "by_split": dict(
                     sorted(Counter(r["split"] for r in gold_records).items())
                 ),

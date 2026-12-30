@@ -138,6 +138,7 @@ _DISH_ALIAS_MAP: dict[str, str] = {
     "chicken curry": "kari ayam",
     "fish cake": "pempek",
     "stir fried water spinach": "tumis kangkung",
+    "stir-fried water spinach": "tumis kangkung",
     "cah kangkung": "tumis kangkung",
     "green chili sauce": "sambal hijau",
     "sambal ijo": "sambal hijau",
@@ -755,6 +756,26 @@ def check_split_decontamination(
         if leaked:
             eval_overlap_count += 1
 
+    # Review H3: doc-to-doc contiguous n-gram overlap between seen and unseen
+    # splits (using a longer 16-word span to catch copied passages without
+    # false-flagging short generic cooking phrases).
+    doc_ngram_n = 16
+    seen_doc_ngrams: set[tuple[str, ...]] = set()
+    for doc in seen_docs:
+        words = _word_tokens(_WS_RE.sub(" ", doc.text.lower()))
+        if len(words) >= doc_ngram_n:
+            for idx in range(len(words) - doc_ngram_n + 1):
+                seen_doc_ngrams.add(tuple(words[idx : idx + doc_ngram_n]))
+    unseen_doc_ngram_overlaps = 0
+    for unseen_split in ("dev_unseen", "test_unseen"):
+        for doc in splits.get(unseen_split, ()):
+            words = _word_tokens(_WS_RE.sub(" ", doc.text.lower()))
+            if len(words) >= doc_ngram_n and any(
+                tuple(words[idx : idx + doc_ngram_n]) in seen_doc_ngrams
+                for idx in range(len(words) - doc_ngram_n + 1)
+            ):
+                unseen_doc_ngram_overlaps += 1
+
     return {
         "clean": (
             family_overlap_count == 0
@@ -768,6 +789,8 @@ def check_split_decontamination(
         "eval_overlap_count": eval_overlap_count,
         "eval_texts_checked": len(eval_text_list),
         "ngram_n": ngram_n,
+        "doc_ngram_n": doc_ngram_n,
+        "unseen_doc_ngram_overlaps": unseen_doc_ngram_overlaps,
     }
 
 
@@ -809,6 +832,7 @@ class NaturalEvalProbe:
     normalized_answer: str
     lang_condition: str
     exposure_bucket: int = 0
+    support_docs: int = 1
 
 
 _INCLUDED_SPLITS: tuple[str, ...] = _TOKENIZER_INCLUDED_SPLITS
@@ -820,8 +844,8 @@ _QTY_PATTERN = (
 )
 _UNIT_PATTERN = (
     r"(?:sendok[ \t]+teh|sendok[ \t]+makan|tablespoons?|teaspoons?|slices?|"
-    r"pounds?|cups?|grams?|gr|kg|ml|liter|sdt|sdm|butir|buah|siung|lembar|"
-    r"batang|potong|tbsp|tsp|oz|lb|g|l)"
+    r"ounces?|pounds?|liters?|litres?|cups?|grams?|gr|kg|ml|sdt|sdm|butir|"
+    r"buah|siung|lembar|batang|potong|tbsp|tsp|oz|lbs?|g|l)"
 )
 _MEASURE_RE = re.compile(
     rf"(?<![\w.,])(?P<qty>{_QTY_PATTERN})[ \t]*(?P<unit>{_UNIT_PATTERN})\b",
@@ -841,14 +865,20 @@ _ID_COOK_TIME_RE = re.compile(
     r"(?P<unit>menit|jam)\b",
     re.IGNORECASE,
 )
-# Review B6: exclude "Prep time:" / "Preparation time:" so prep time is never mislabeled as cook_time.
-_EN_PREP_TIME_LINE_RE = re.compile(
-    r"\b(?:prep|preparation|chill|rest|marinat\w*|soak|stand)[ \t]+time[ \t]*:",
+# Review B6 / M3: strip non-cooking time clauses ("Prep time: 15 min",
+# "Total time: 1 hr", "Cooling time: 20 min") rather than dropping the whole
+# line (which may also contain "; Cook time: 45 min").
+_EN_NON_COOK_TIME_CLAUSE_RE = re.compile(
+    r"\b(?:prep|preparation|total|active|inactive|chill(?:ing)?|cool(?:ing)?|"
+    r"rest(?:ing)?|ris(?:e|ing)|marinat\w*|soak(?:ing)?|stand(?:ing)?)"
+    r"[ \t]+time[ \t]*:[ \t]*\d+(?:[.,]\d+)?[ \t]*"
+    r"(?:minutes?|mins?|hours?|hrs?)\b",
     re.IGNORECASE,
 )
 _EN_COOK_TIME_RE = re.compile(
-    r"\b(?:Time|Cooking[ \t]+time|Cook[ \t]+time|"
-    r"Baking(?:[ \t]+time)?|Bake[ \t]+time)[ \t]*:[ \t]*(?P<qty>\d+(?:[.,]\d+)?)[ \t]*"
+    r"(?<![a-z])(?:Cooking[ \t]+time|Cook[ \t]+time|"
+    r"Baking(?:[ \t]+time)?|Bake[ \t]+time|"
+    r"(?:^|[;\n])[ \t]*Time)[ \t]*:[ \t]*(?P<qty>\d+(?:[.,]\d+)?)[ \t]*"
     r"(?P<unit>minutes?|mins?|hours?|hrs?)\b",
     re.IGNORECASE,
 )
@@ -884,6 +914,9 @@ _EXTRACT_UNIT_CANONICAL: dict[str, str] = {
     "kg": "kg",
     "ml": "ml",
     "liter": "l",
+    "liters": "l",
+    "litre": "l",
+    "litres": "l",
     "l": "l",
     "cup": "cup",
     "cups": "cup",
@@ -892,6 +925,7 @@ _EXTRACT_UNIT_CANONICAL: dict[str, str] = {
     "oz": "oz",
     "pound": "lb",
     "pounds": "lb",
+    "lbs": "lb",
     "lb": "lb",
     "slice": "slice",
     "slices": "slice",
@@ -948,6 +982,125 @@ def _require_positive_int(name: str, value: int) -> int:
     return value
 
 
+_NON_INGREDIENT_SUBJECTS: frozenset[str] = frozenset(
+    {
+        # Connectors, prepositions, verbs, and quantifiers (review M3).
+        "to",
+        "or",
+        "and",
+        "of",
+        "for",
+        "with",
+        "from",
+        "into",
+        "in",
+        "on",
+        "at",
+        "by",
+        "as",
+        "per",
+        "plus",
+        "more",
+        "less",
+        "each",
+        "put",
+        "add",
+        "pour",
+        "mix",
+        "stir",
+        "cook",
+        "bake",
+        "boil",
+        "heat",
+        "serve",
+        "use",
+        "until",
+        "then",
+        "about",
+        "around",
+        "approx",
+        "optional",
+        "divided",
+        "melted",
+        "chopped",
+        "diced",
+        "minced",
+        "sliced",
+        "grated",
+        "crushed",
+        "peeled",
+        "small",
+        "medium",
+        "large",
+        "fresh",
+        "dried",
+        "ground",
+        # Indonesian connectors, verbs, and unpunctuated trailing modifiers
+        # so "Wortel 1 buah kecil" / "Kelapa 1/2 butir diparut" fall back to head.
+        "untuk",
+        "dan",
+        "atau",
+        "dari",
+        "dengan",
+        "yang",
+        "di",
+        "ke",
+        "pada",
+        "sampai",
+        "hingga",
+        "lalu",
+        "kemudian",
+        "sekitar",
+        "secukupnya",
+        "kecil",
+        "sedang",
+        "besar",
+        "utuh",
+        "diparut",
+        "parut",
+        "dicincang",
+        "cincang",
+        "diiris",
+        "iris",
+        "dipotong",
+        "potong",
+        "dikupas",
+        "kupas",
+        "direbus",
+        "rebus",
+        "digoreng",
+        "goreng",
+        "dibakar",
+        "bakar",
+        "dipanggang",
+        "panggang",
+        "dihaluskan",
+        "halus",
+        "memarkan",
+        "dimemarkan",
+        "geprek",
+        "digeprek",
+        "kocok",
+        "dikocok",
+        "cair",
+        "kental",
+        "encer",
+        "panas",
+        "hangat",
+        "dingin",
+        "matang",
+        "mentah",
+        "muda",
+        "tua",
+        "segar",
+    }
+)
+_TRAILING_CONNECTOR_RE = re.compile(
+    r"(?:[ \t]+(?:and|or|to|of|for|with|from|into|plus|dan|atau|dari|untuk|dengan|yang))+$",
+    re.IGNORECASE,
+)
+
+
 def _clean_ingredient_subject(raw_tail: str) -> str:
     newline = raw_tail.find("\n")
     if newline != -1:
@@ -964,11 +1117,14 @@ def _clean_ingredient_subject(raw_tail: str) -> str:
     if next_measure:
         raw_tail = raw_tail[: next_measure.start()]
 
-    subject = _WS_RE.sub(" ", raw_tail).strip().strip(".,;:-–—'\"")
+    subject = _WS_RE.sub(" ", raw_tail).strip().strip(".,;:-–—'\"").strip()
     if subject.lower().startswith("of "):
         subject = subject[3:].strip()
+    subject = _TRAILING_CONNECTOR_RE.sub("", subject).strip()
     subject = subject.lower()
     if not 2 <= len(subject) <= 40:
+        return ""
+    if subject in _NON_INGREDIENT_SUBJECTS:
         return ""
     if not re.fullmatch(r"[a-zà-ÿ][a-zà-ÿ' -]*", subject):
         return ""
@@ -1016,9 +1172,12 @@ def _clean_ingredient_head(raw_head: str) -> str:
         last_cut = max(last_cut, m.end())
     head = head[last_cut:]
     head = _LEADING_BULLET_RE.sub("", head)
-    head = _WS_RE.sub(" ", head).strip().strip(".,;:-–—'\"")
+    head = _WS_RE.sub(" ", head).strip().strip(".,;:-–—'\"").strip()
+    head = _TRAILING_CONNECTOR_RE.sub("", head).strip()
     head = head.lower()
     if not 2 <= len(head) <= 40:
+        return ""
+    if head in _NON_INGREDIENT_SUBJECTS:
         return ""
     if not re.fullmatch(r"[a-zà-ÿ][a-zà-ÿ' -]*", head):
         return ""
@@ -1060,9 +1219,10 @@ def _extract_doc_candidates(doc: NaturalDoc) -> list[_FactCandidate]:
 
     cook_re = _ID_COOK_TIME_RE if lang == "id" else _EN_COOK_TIME_RE
     for line in text.splitlines():
-        if lang == "en" and _EN_PREP_TIME_LINE_RE.search(line):
-            continue
-        cook_match = cook_re.search(line)
+        line_for_cook = (
+            _EN_NON_COOK_TIME_CLAUSE_RE.sub("", line) if lang == "en" else line
+        )
+        cook_match = cook_re.search(line_for_cook)
         if cook_match:
             qty = normalize_quantity_text(cook_match.group("qty"), lang=lang)
             unit_raw = cook_match.group("unit").lower()
@@ -1312,12 +1472,12 @@ def extract_natural_facts(
                 answer=representative.answer,
                 normalized_answer=top_answer,
                 split=split,
-                support_docs=total_docs,
+                support_docs=top_count,
             )
         )
         consensus_kept += 1
         kept_agreements.append(agreement)
-        if total_docs >= 2:
+        if top_count >= 2:
             multi_doc_facts_kept += 1
             multi_doc_agreements.append(agreement)
         else:
@@ -1453,6 +1613,7 @@ def build_natural_sft_and_eval(
                     normalized_answer=fact.normalized_answer,
                     lang_condition=fact.lang,
                     exposure_bucket=0,
+                    support_docs=fact.support_docs,
                 )
             )
         eval_probes[split] = tuple(probes)

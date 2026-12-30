@@ -514,9 +514,9 @@ def _require_dev_reports_for_test(
     parser: argparse.ArgumentParser,
     eff: EffectiveArgs,
     *,
-    tokenizer_sha256: str,
+    tokenizer_sha256_by_stage: dict[str, str],
 ) -> list[dict[str, str]]:
-    """Refuse ``--phase test`` on smoke or without verified full dev reports (A3)."""
+    """Refuse ``--phase test`` on smoke or without verified full dev reports (A3/C1)."""
     if eff.smoke:
         parser.error(
             "--phase test is refused with --smoke; sealed test splits may "
@@ -527,6 +527,7 @@ def _require_dev_reports_for_test(
     )
     verified: list[dict[str, str]] = []
     for stage in stages:
+        expected_tok_sha = tokenizer_sha256_by_stage[stage]
         path = eff.output_dir / f"{stage}_dev_report.json"
         if not path.is_file():
             parser.error(
@@ -556,7 +557,7 @@ def _require_dev_reports_for_test(
         tok_info = settings.get("tokenizer")
         if (
             not isinstance(tok_info, dict)
-            or tok_info.get("sha256") != tokenizer_sha256
+            or tok_info.get("sha256") != expected_tok_sha
         ):
             parser.error(
                 f"--phase test refused: dev report {path} tokenizer sha256 "
@@ -1630,7 +1631,7 @@ def _routed_sft_and_eval(
         "model_config": asdict(cfg),
         "params": params,
         "tokenizer": {
-            "path": str(step5.TOKENIZER_PATH),
+            "path": str(step5.tokenizer_path_for_stage(stage)),
             "vocab_size": tokenizer.vocab_size,
             "sha256": tokenizer_sha256,
         },
@@ -2118,7 +2119,7 @@ def _train_smoke_dense_baseline(
         "model_config": asdict(cfg),
         "params": _adjusted_param_counts(cfg),
         "tokenizer": {
-            "path": str(step5.TOKENIZER_PATH),
+            "path": str(step5.tokenizer_path_for_stage(stage)),
             "vocab_size": tokenizer.vocab_size,
             "sha256": tokenizer_sha256,
         },
@@ -2840,17 +2841,8 @@ def _load_step6_bm25_dev(
 
 
 def _natural_multi_doc_info(bundle: Any) -> dict[str, Any]:
-    all_docs = [
-        doc for split in NATURAL_SPLITS for doc in bundle.splits[split]
-    ]
-    deduped, family_map = deduplicate_and_group_families(
-        all_docs, jaccard_threshold=step5.JACCARD_THRESHOLD
-    )
-    if len(deduped) != len(all_docs):
-        raise RuntimeError(
-            "frozen natural split files contain duplicate texts; cannot "
-            "compute family document counts"
-        )
+    # Review M6 / B10: reuse persisted bundle.family_map rather than recomputing.
+    family_map = bundle.family_map
     counts = Counter(family_map.values())
     multi = {family for family, count in counts.items() if count >= 2}
     histogram = Counter(counts.values())
@@ -2858,7 +2850,7 @@ def _natural_multi_doc_info(bundle: Any) -> dict[str, Any]:
         "definition": (
             "families with >= 2 frozen recipe documents across "
             "train_sft + dev_seen + test_seen + dev_unseen + test_unseen "
-            "(Decision 1A diagnostic slice)"
+            "(Decision 1A diagnostic slice; family_map reused from bundle)"
         ),
         "family_count": len(counts),
         "fam_doc_counts_histogram": {
@@ -2876,6 +2868,21 @@ def _natural_multi_doc_info(bundle: Any) -> dict[str, Any]:
                 for probe in bundle.eval_probes[split]
                 if getattr(probe, "family_id", None) in multi
             )
+            for split in ("dev_seen", "test_seen", "dev_unseen", "test_unseen")
+        },
+        "support_docs_probe_counts_full": {
+            split: {
+                "singleton_support_1": sum(
+                    1
+                    for probe in bundle.eval_probes[split]
+                    if getattr(probe, "support_docs", 1) < 2
+                ),
+                "multi_doc_support_ge2": sum(
+                    1
+                    for probe in bundle.eval_probes[split]
+                    if getattr(probe, "support_docs", 1) >= 2
+                ),
+            }
             for split in ("dev_seen", "test_seen", "dev_unseen", "test_unseen")
         },
         "_multi_set": multi,
@@ -3086,6 +3093,36 @@ def _collect_variant_cross_seed(
                         seed,
                         1.0 if nc["non_collapsed"] else 0.0,
                     )
+                if "per_slice_balanced" in nc:
+                    add(
+                        f"{bundle_key}.per_slice_balanced",
+                        seed,
+                        1.0 if nc["per_slice_balanced"] else 0.0,
+                    )
+        for key, pam in (obj.get("prior_adjusted_metrics") or {}).items():
+            if isinstance(pam, dict):
+                add(
+                    f"prior_adjusted.{key}.overall_lift_over_majority",
+                    seed,
+                    pam.get("overall_lift_over_majority"),
+                )
+                lt = pam.get("long_tail") or {}
+                add(
+                    f"prior_adjusted.{key}.long_tail_acc",
+                    seed,
+                    lt.get("acc"),
+                )
+                bm = pam.get("balanced_macro") or {}
+                add(
+                    f"prior_adjusted.{key}.balanced_macro_acc",
+                    seed,
+                    bm.get("acc"),
+                )
+                add(
+                    f"prior_adjusted.{key}.balanced_macro_lift",
+                    seed,
+                    bm.get("lift_over_majority"),
+                )
         ablation = obj.get("ablation")
         if isinstance(ablation, dict):
             summary = ablation.get("summary") or {}
@@ -3162,6 +3199,7 @@ def _build_variant_report(
     norm_seed_map: dict[int, dict[str, Any]],
     param_table: dict[str, Any],
     include_pre_sft: bool,
+    natural_reference_labels: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     seed_reports: dict[str, Any] = {}
     for seed in sorted(norm_seed_map):
@@ -3230,22 +3268,22 @@ def _build_variant_report(
             if cl_matrix:
                 seed_entry["cross_lingual_matrix"] = cl_matrix
         else:
-            # SPEC-NAT-GOLD-1: prior-adjusted/long-tail metrics + plausibility screen.
+            # SPEC-NAT-GOLD-1 + Review H1: fit majority baseline and top-20 set
+            # strictly on dev_seen reference labels in BOTH --phase dev and
+            # --phase test (never fall back to fitting on sealed test_*).
+            if not natural_reference_labels:
+                raise RuntimeError(
+                    "natural variant report requires explicit dev_seen "
+                    "natural_reference_labels for prior_adjusted_metrics (review H1)"
+                )
             prior_adj: dict[str, Any] = {}
             plausibility: dict[str, Any] = {}
-            dev_seen_preds = (
-                obj["post_sft_raw"]
-                .get("dev_seen_generative", {})
-                .get("predictions")
-            )
             for key, res in obj["post_sft_raw"].items():
                 if isinstance(res, dict) and "predictions" in res:
                     preds = res["predictions"]
                     prior_adj[key] = compute_prior_adjusted_metrics(
                         preds,
-                        reference_predictions=dev_seen_preds
-                        if dev_seen_preds
-                        else preds,
+                        reference_predictions=natural_reference_labels,
                     )
                     plausibility[key] = screen_answer_plausibility(
                         preds, field="predicted"
@@ -3253,6 +3291,7 @@ def _build_variant_report(
             if prior_adj:
                 seed_entry["prior_adjusted_metrics"] = prior_adj
                 seed_entry["plausibility_screen"] = plausibility
+                obj["prior_adjusted_metrics"] = prior_adj
         if obj.get("extra"):
             seed_entry["extra"] = obj["extra"]
         seed_reports[str(seed)] = seed_entry
@@ -3323,7 +3362,7 @@ def _build_settings(
         "timing_label": "dev-only",
         "test_splits_evaluated": bool(phase == "test"),
         "tokenizer": {
-            "path": str(step5.TOKENIZER_PATH),
+            "path": str(step5.tokenizer_path_for_stage(stage)),
             "vocab_size": tokenizer.vocab_size,
             "sha256": tokenizer_sha256,
         },
@@ -3906,6 +3945,21 @@ def run_dev_stage(
     }
 
     # 7. Report assembly.
+    natural_ref_labels: list[dict[str, Any]] | None = None
+    if stage == "natural":
+        ref_probes = (
+            data.dev_seen_probes
+            if eff.smoke
+            else (bundle.eval_probes["dev_seen"] if bundle is not None else data.dev_seen_probes)
+        )
+        natural_ref_labels = [
+            {
+                "eval_lang": p.eval_lang,
+                "fact_type": p.fact_type,
+                "expected": p.answer,
+            }
+            for p in ref_probes
+        ]
     runs = {
         variant: _build_variant_report(
             variant=variant,
@@ -3914,6 +3968,7 @@ def run_dev_stage(
             norm_seed_map=norm[variant],
             param_table=param_table,
             include_pre_sft=True,
+            natural_reference_labels=natural_ref_labels,
         )
         for variant in ALL_VARIANTS
         if variant in norm
@@ -4282,6 +4337,18 @@ def run_test_stage(
             splits=("test_seen",),
         )
 
+    natural_ref_labels: list[dict[str, Any]] | None = None
+    if stage == "natural":
+        if bundle is None:
+            raise RuntimeError("natural test stage requires the natural bundle")
+        natural_ref_labels = [
+            {
+                "eval_lang": p.eval_lang,
+                "fact_type": p.fact_type,
+                "expected": p.answer,
+            }
+            for p in bundle.eval_probes["dev_seen"]
+        ]
     runs = {
         variant: _build_variant_report(
             variant=variant,
@@ -4290,6 +4357,7 @@ def run_test_stage(
             norm_seed_map=norm[variant],
             param_table=param_table,
             include_pre_sft=False,
+            natural_reference_labels=natural_ref_labels,
         )
         for variant in ALL_VARIANTS
     }
@@ -4755,7 +4823,11 @@ def _build_meta(
         "step6_dir": str(eff.step6_dir),
         "output_dir": str(eff.output_dir),
         "tokenizer": {
-            "path": str(step5.TOKENIZER_PATH),
+            "path": str(
+                step5.tokenizer_path_for_stage(
+                    "natural" if eff.stage == "natural" else "synthetic"
+                )
+            ),
             "vocab_size": tokenizer.vocab_size,
             "sha256": tokenizer_sha256,
         },
@@ -4784,17 +4856,33 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     eff = _resolve_effective_args(parser, args)
 
-    tokenizer = step5._load_tokenizer()
-    tokenizer_sha256 = step5._sha256_file(step5.TOKENIZER_PATH)
+    run_synthetic = eff.stage in ("synthetic", "all")
+    run_natural = eff.stage in ("natural", "all")
+    stage_tokenizers: dict[str, tuple[ByteBPETokenizer, str]] = {}
+    if run_synthetic:
+        stage_tokenizers["synthetic"] = (
+            step5._load_tokenizer("synthetic"),
+            step5._sha256_file(step5.tokenizer_path_for_stage("synthetic")),
+        )
+    if run_natural:
+        stage_tokenizers["natural"] = (
+            step5._load_tokenizer("natural"),
+            step5._sha256_file(step5.tokenizer_path_for_stage("natural")),
+        )
+    primary_stage = "synthetic" if run_synthetic else "natural"
+    tokenizer, tokenizer_sha256 = stage_tokenizers[primary_stage]
+
     dev_reports_verified: list[dict[str, str]] = []
     if eff.phase == "test":
         dev_reports_verified = _require_dev_reports_for_test(
-            parser, eff, tokenizer_sha256=tokenizer_sha256
+            parser,
+            eff,
+            tokenizer_sha256_by_stage={
+                st: sha for st, (_, sha) in stage_tokenizers.items()
+            },
         )
 
     corpus = generate_synthetic_corpus(seed=0)
-    run_synthetic = eff.stage in ("synthetic", "all")
-    run_natural = eff.stage in ("natural", "all")
     bundle = step5.build_natural_bundle() if run_natural else None
 
     git_info = _git_info()
@@ -4841,12 +4929,13 @@ def main(argv: list[str] | None = None) -> int:
             continue
         if stage == "natural" and not run_natural:
             continue
+        stage_tok, stage_tok_sha = stage_tokenizers[stage]
         if eff.phase == "dev":
             report = run_dev_stage(
                 stage,
                 eff=eff,
-                tokenizer=tokenizer,
-                tokenizer_sha256=tokenizer_sha256,
+                tokenizer=stage_tok,
+                tokenizer_sha256=stage_tok_sha,
                 corpus=corpus,
                 bundle=bundle,
                 shared_init=shared_init,
@@ -4859,8 +4948,8 @@ def main(argv: list[str] | None = None) -> int:
             report = run_test_stage(
                 stage=stage,
                 eff=eff,
-                tokenizer=tokenizer,
-                tokenizer_sha256=tokenizer_sha256,
+                tokenizer=stage_tok,
+                tokenizer_sha256=stage_tok_sha,
                 corpus=corpus,
                 bundle=bundle,
                 shared_init=shared_init,

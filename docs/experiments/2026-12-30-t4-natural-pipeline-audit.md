@@ -1,29 +1,69 @@
-# T2/T4 Natural Pipeline Audit & Fixes (`B1–B7, B9, B10` + `SPEC-NAT-GOLD-1`)
+# T4 + T4b Natural Pipeline Fixes & `SPEC-NAT-GOLD-1` Audit
 
 Date: 2026-12-30
-Status: Complete (L0 audit over frozen splits + L1/L2 regression tests; `test_seen`/`test_unseen` texts never inspected or evaluated).
-Code: `src/slm/corpus.py`, `src/slm/eval.py`, `scripts/step4_prepare_corpus.py`, `scripts/step5_dense_eval.py`, `scripts/step6_bm25_rag.py`, `scripts/step7_grid.py`, `scripts/audit_natural_labels.py`, `configs/data_registry.json`, `docs/datasets.md`.
-Manifests updated: `configs/split_manifest.json` (`manifest_version=2.0`), `configs/frozen_eval_manifest.json` (`manifest_sha256=69c26ef2...`, synthetic split hashes bit-for-bit identical; locked 12k tokenizer `data/processed/tokenizer.json` preserved untouched at `sha256=91b60984...`).
+Status: **T4 + T4b code, v2 splits, v2 natural tokenizer, frozen manifest, and dev gold template complete** (human grading of the 200-item `SPEC-NAT-GOLD-1` gold template remains open; full natural Steps 5–7 retraining not yet run).
+Review provenance: implements `T4` (`B1–B7, B9, B10` from `docs/reviews/2026-12-29-full-repo-review.md`) and all `T4b` review fixes (`C1, H1–H5, M1–M6, L1–L2` from `docs/reviews/2026-12-30-t4-review.md`).
+Artifacts (local, git-ignored):
+- Pre-T4 audit: `artifacts/audit_natural_labels_before.json` (archived v1 manifests at `artifacts/prefix_snapshot/{split_manifest_v1,frozen_eval_manifest_v1}.json`)
+- Post-T4b audit: `artifacts/audit_natural_labels_after.json`
+- Dev-only `100 EN + 100 ID` source-/family-stratified manual gold template (`dev_seen`/`dev_unseen` only, sealed `test_*` excluded): `artifacts/natural_gold_audit_template.json`
 
-## Before vs After Audit (`scripts/audit_natural_labels.py`, L0)
+---
 
-| Check | Pre-fix v1 (`artifacts/audit_natural_labels_before.json`) | Post-fix v2 (`artifacts/audit_natural_labels_after.json`) |
+## 1. Before vs After Natural Corpus Audit (exact artifact figures)
+
+All numbers below come directly from `artifacts/audit_natural_labels_before.json` (pre-T4 splits evaluated with the T4 extractor), `artifacts/audit_natural_labels_after.json`, `configs/split_manifest.json` (v2.1), and `configs/frozen_eval_manifest.json`.
+
+| Check | Pre-T4 (`audit_before.json`) | Post-T4b (`audit_after.json` / `split_manifest.json`) |
 | --- | ---: | ---: |
-| Total docs / recipes | `6,270` / `5,338` | `6,269` / `5,337` |
-| **B1** Flattened recipes (`"\n" not in text`) | **`5,338` (`100.0%`)** | **`0` (`0.0%`)** |
-| **B2** Double-norm artifacts (`^\d{4,} <small_unit>`) | `0` | **`0`** |
-| **B3** Cross-split overlaps under strengthened `normalize_family_key` (Roman numerals + EN↔ID aliases + cross-kind) | **`23`** | **`0`** |
-| **B4** Multi-doc families (`>=2` docs) / total families | `176` / `6,037` (`409` docs) | **`219`** / `5,987` (`502` docs) |
-| **B5** N-gram (`n=8`) decontamination vs unseen eval prompts | never run in production (`eval_texts_checked=0`) | **`clean=True`, `0` overlaps across `4,643` prompts** (`1` contaminating seen recipe doc dropped; Wikibooks subpage book-path prefixes stripped) |
-| **B6** Foodista non-recipe blog/essay docs flagged | **`539`** | **`0`** (all `1,440` sampled Foodista docs pass recipe filter) |
-| **B9** Download SHA-256 verified before move & `permitted_uses` enforced | post-move check, unused | **pre-move fail-closed SHA-256 + `permitted_uses` enforced in Steps 4/5/6** |
-| **B10** Persisted `family_id` in split JSONL + decontamination asserted on load | `False` | **`True`** |
-| Natural consensus eval probes (`dev_seen / dev_unseen / test_seen / test_unseen`) | `6,393` (`1603 / 1410 / 1461 / 1519` under v2 extractor) | **`9,574`** (`2392 / 2224 / 2539 / 2419`) |
-| Corpus mix (EN / ID; recipe / general) | `49.69% / 50.31%`; `80.16% / 19.84%` | `50.52% / 49.48%`; `80.48% / 19.52%` |
+| Total docs / recipe docs (post-decontam) | `6,270` / `5,338` | **`6,269`** / **`5,337`** (`1` seen recipe dropped by B5 decontam) |
+| **B1** flattened recipes (`\n` absent) | `5,338` (`100.0%`) | **`0` (`0.0%`)** |
+| **B10** persisted `family_id` in split JSONL | `False` | **`True`** |
+| **B2** double-normalization artifacts (`1125 sdt`-style) | `0` | **`0`** across all 4 eval splits (and `H2` fixed on `predicted` & RAG matching) |
+| **B3** cross-split strengthened `family_key` overlaps | `23` | **`0`** |
+| **B3/B4** total families (`singleton` / `multi-doc` / docs in multi-doc) | `6,037` (`5,861` / `176` / `409`) | **`5,986`** (`5,766` / `220` / `503`) |
+| **B5** unseen eval decontamination (`eval_texts_checked` / overlaps) | unchecked | **`9,604` prompt + prompt+answer texts checked → `0` overlaps (`clean=True`)** |
+| **B6/M1** Foodista non-recipes flagged (independent audit heuristic) | `539 / 1,440` | **`0 / 1,440`** |
+| Natural extracted eval probes (`dev_seen / dev_unseen / test_seen / test_unseen`) | `5,964` (`1,603 / 1,410 / 1,461 / 1,490`)* | **`9,705`** (`2,353 / 2,399 / 2,550 / 2,403`) |
+| Post-decontam frozen split mix (`EN / ID`, `recipe / general`) | `49.69% / 50.31%`, `80.16% / 19.84%` | **`50.19% / 49.81%`**, **`80.36% / 19.64%`** (`8,712,855` chars) |
 
-## `SPEC-NAT-GOLD-1` Additions
+*\*Note: the archived v1 `frozen_eval_manifest_v1.json` (generated by the pre-T4 extractor) had `6,393` probes; re-extracting those same v1 flattened splits with the T4 extractor in `audit_natural_labels_before.json` yielded `5,964` probes.*
 
-- **Prior-adjusted & long-tail metrics (`slm.eval.compute_prior_adjusted_metrics`):** per `(eval_lang, fact_type)` majority-class baseline, lift over majority, `top1_predicted` & share (exposes `1 cup` prior guessing), long-tail accuracy (outside top-20 frequent answers), and balanced macro accuracy (`n >= 20`). Wired automatically into natural reports in `scripts/step7_grid.py`.
-- **Deterministic food-safety & unit-plausibility screen (`slm.eval.screen_answer_plausibility`):** flags impossible oven temperatures (`<50 C` or `>320 C`), non-positive quantities, corrupted multi-digit unit values (`>50 sdt/sdm/cup/kg/l`), and absurd cook times (`>1440 min` / `>24 hours`).
-- **Routing reporting fixes:** added `by_lang_and_fact_type` cross-tab to `slm.eval.inspect_routing` and separated `overall_non_collapsed` from `per_slice_balanced` in `scripts/step7_grid.py`.
-- **Manual dev gold-set template:** deterministic `100 EN + 100 ID` dev-only audit template exported to `artifacts/natural_gold_audit_template.json` (strictly `dev_seen` / `dev_unseen` only; zero sealed `test_*` rows).
+---
+
+## 2. Explicit B4 Singleton Disclosure (`min_support=1`)
+
+Because `5,766 / 5,986` (`96.32%`) of natural recipe families are single-document families, the extracted natural fact pool (`24,584` kept facts across all 5 splits, `750` ambiguous discarded) consists of:
+- **`24,496` singleton-supported facts (`99.64%`, `support_docs == 1`)**
+- **`88` multi-document-supported facts (`0.36%`, `support_docs >= 2`)**
+
+Accordingly, `NaturalFact.support_docs` and `NaturalEvalProbe.support_docs` now record **`top_count`** (the number of distinct documents voting for the winning answer, not total cluster size), and Step 7 natural reports explicitly track singleton (`support_docs == 1`) vs multi-doc (`support_docs >= 2`) probe counts instead of implying multi-source consensus on singleton facts. (Note that `oracle_agreement_ceiling = 1.0` for `2–4`-doc clusters is expected mathematically when `min_consensus = 0.80`.)
+
+---
+
+## 3. Tokenizer Isolation (`C1`) & Frozen Manifest Parity
+
+- **v1 Synthetic tokenizer (untouched):** `data/processed/tokenizer.json` (`sha256=91b6098424594d8d33c74b2919047159b3f92a2928c34774655124984a06c7c9`) remains locked for all synthetic Step 5/6/7 and `SPEC-CAP-1` runs.
+- **v2 Natural tokenizer (new, leak-free):** `data/processed/tokenizer_v2_natural.json` (`sha256=83acd916812c22c02f581da16a8b52a52ab8624cd4402c15a70de7cb5bf9a6d6`), trained strictly on v2 natural seen splits (`4,326` docs, `corpus_sha256=4539aabddf9a2e3148b657aabef36bcdfd2c8aeb60bd3929e9ec4af3cef97d3b`; zero hash overlap with `dev_unseen`/`test_unseen`; fertility `1.5127` EN / `1.6470` ID tok/word on `dev_seen`; round-trip ok on `1,258` dev docs).
+- **`configs/frozen_eval_manifest.json`:** updated (`manifest_sha256=7eda50780fc1dbf921cbe22a9387de0d53ec1ab8c1010872f172c0b0eef70cbf`). All 4 synthetic split probe hashes (`dev_seen`, `dev_unseen`, `test_seen`, `test_unseen`) are **100% bit-for-bit identical** to prior post-fix synthetic runs.
+
+---
+
+## 4. `SPEC-NAT-GOLD-1` Dev Gold Template (`M2`) & Safeguards (`H1–H4, M3–M6`)
+
+- **Source- and family-stratified dev template (`artifacts/natural_gold_audit_template.json`):** `200` items (`100 EN + 100 ID`, `102 dev_seen / 98 dev_unseen`, `0` sealed `test_*` rows, **`200` distinct families**):
+  - EN: `50` `common_pile_foodista_filtered` + `50` `gossminn_wikibooks_cookbook`
+  - ID: `63` `wikimedia_idwikibooks` + `30` `lorthgyu_indonesian_recipes` + `7` `wikimedia_wikipedia_id_shard1`
+- **`H1` (`--phase test` prior baseline firewall):** Step 7 passes explicit `dev_seen` reference labels into `compute_prior_adjusted_metrics` for both `--phase dev` and `--phase test` (failing loudly if missing; missing reference slices emit `majority_answer: None` / `reference_slice_missing: True` rather than fitting on `test_*`).
+- **`H2` (B2 decimal safety):** `_score_qa_probe`, `slm.rag._normalize_for_match`, `scripts/step6_bm25_rag.py`, and `slm.capacity_pilot` preserve already-normalized decimal answers/predictions (e.g. `"1.125 sdt"` in `lang="id"`).
+- **`H4` (fail-closed `permitted_uses`):** `configs/data_registry.json` resolved via absolute path, fails closed if missing/empty, enforced across pretrain, SFT/eval, and RAG.
+- **`M4` (plausibility screen):** covers Indonesian units (`butir`, `buah`, `siung`, `lembar`, `batang`, `potong`, `slice`, `gelas`, `cangkir`, `seconds`, `detik`), avoids false-flagging `"1 c"` (`cup`) on `ingredient_quantity` as `<50 C`, and avoids false-flagging `"180 -200 C"` ranges as negative temperatures.
+- **`M5` (pinned URLs):** all 4 HF repos pinned to immutable commit SHAs and `wikimedia_idwikibooks` pinned to dated dump `20261201` (SHA-1 `fdf9df904e545078bdb5d433e810e145a5209884`).
+
+---
+
+## 5. Verification Levels (`AGENTS.md` §1.7)
+
+- **L1 example + L2 Hypothesis property tests:** `tests/spec_corpus.py` (`test_t4_*`, `test_t4b_*`) and `tests/spec_eval.py` (`test_p8_*`, `test_t4b_*`, Hypothesis L2 `test_p9_prior_adjusted_metrics_invariants_l2`) — all passing ("no counterexample found").
+- **L1 native C11 core (ASan/UBSan):** `make -C native clean && make -C native all` — clean.
+- **L0 empirical (dev-only):** `scripts/step7_grid.py --smoke --stage natural --phase dev` using `tokenizer_v2_natural.json` (`smoke_verification.passed=True`, `all_matched=True`, `test_splits_evaluated=False`).

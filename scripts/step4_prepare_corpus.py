@@ -58,6 +58,8 @@ SPLIT_MANIFEST_PATH = Path("configs/split_manifest.json")
 SPLITS_DIR = Path("data/processed/splits")
 TOKENIZER_16K_PATH = Path("data/processed/tokenizer_16k.json")
 TOKENIZER_PATH = Path("data/processed/tokenizer.json")
+TOKENIZER_V2_NATURAL_16K_PATH = Path("data/processed/tokenizer_v2_natural_16k.json")
+TOKENIZER_V2_NATURAL_PATH = Path("data/processed/tokenizer_v2_natural.json")
 
 USER_AGENT = "research-slm/0.1"
 DOWNLOAD_CHUNK_SIZE = 1 << 20
@@ -96,7 +98,8 @@ EN_WIKI_GENERAL_DOCS = 442
 # ---------------------------------------------------------------------------
 
 _WS_RE = re.compile(r"\s+")
-_HSPACE_RE = re.compile(r"[ \t\f\v]+")
+# Review M3: normalize NBSP (\u00a0) alongside regular horizontal whitespace.
+_HSPACE_RE = re.compile(r"[ \t\f\v\u00a0]+")
 _HTML_BLOCK_END_RE = re.compile(
     r"(?:<br\s*/?>|</(?:p|div|li|tr|h[1-6]|section|article)>)", re.I
 )
@@ -107,8 +110,10 @@ _POISON_OR_JUNK_RE = re.compile(
     r"system\s+prompt\s*:)",
     re.I,
 )
+_FOODISTA_INGREDIENTS_HDR_RE = re.compile(r"(?im)^\s*ingredients?\b")
+_FOODISTA_ABOUT_HDR_RE = re.compile(r"(?im)^\s*about\b")
 _FOODISTA_SECTION_RE = re.compile(
-    r"(?im)^\s*(?:ingredients?|directions?|instructions?|preparation|method)\b"
+    r"(?im)^\s*(?:ingredients?|directions?|instructions?|method)\b"
 )
 _FOODISTA_QTY_RE = re.compile(
     r"(?i)(?<![\w.,])(?:\d+(?:[.,/]\d+)?|[½¼¾⅓⅔⅛])[ \t]*"
@@ -292,16 +297,32 @@ def _has_poisoning_or_markup_junk(text: str) -> bool:
 
 
 def _is_foodista_recipe(title: str, cleaned: str) -> bool:
-    """Filter Foodista documents to genuine recipes (review B6).
+    """Filter Foodista documents to genuine recipes (review B6 / M1).
 
-    Rejects news/blog/diet posts tagged as Foodista documents that lack both
-    recipe section headers and repeated cooking quantity + action structure.
+    Rejects news/blog/diet posts, ``About``-without-``Ingredients`` food
+    encyclopedia entries, and short link-stubs.
     """
-    if _FOODISTA_SECTION_RE.search(cleaned):
-        return True
+    del title
+    has_ingredients = bool(_FOODISTA_INGREDIENTS_HDR_RE.search(cleaned))
+    has_about = bool(_FOODISTA_ABOUT_HDR_RE.search(cleaned))
     qtys = _FOODISTA_QTY_RE.findall(cleaned)
     verbs = {v.lower() for v in _FOODISTA_COOK_VERB_RE.findall(cleaned)}
-    if len(qtys) >= 2 and len(verbs) >= 2:
+    nonempty_lines = [ln for ln in cleaned.splitlines() if ln.strip()]
+
+    # Reject encyclopedia "About ..." pages lacking an Ingredients section.
+    if has_about and not has_ingredients:
+        return False
+    # Reject very short link stubs (< 4 lines or < 25 words).
+    if len(nonempty_lines) < 4 or len(cleaned.split()) < 25:
+        return False
+    # Primary positive check: explicit Ingredients header + >= 1 quantity.
+    if has_ingredients and len(qtys) >= 1:
+        return True
+    # Secondary positive check: Directions/Instructions/Method + >= 2 quantities + >= 2 verbs.
+    if _FOODISTA_SECTION_RE.search(cleaned) and len(qtys) >= 2 and len(verbs) >= 2:
+        return True
+    # Fallback for headerless recipes with strong ingredient+cooking structure.
+    if len(qtys) >= 3 and len(verbs) >= 2:
         return True
     return False
 
@@ -1271,10 +1292,26 @@ def main(argv: list[str] | None = None) -> int:
         "--splits-only",
         action="store_true",
         help=(
-            "Regenerate frozen natural splits and split_manifest.json while "
-            "keeping the existing locked data/processed/tokenizer.json intact "
-            "(verifies round-trip & fertility on the locked tokenizer)."
+            "Regenerate splits and manifest without retraining the tokenizer; "
+            "refuses to proceed if unseen splits or the tokenizer training "
+            "corpus hash changed (review C1)."
         ),
+    )
+    parser.add_argument(
+        "--tokenizer-out",
+        type=Path,
+        default=TOKENIZER_V2_NATURAL_PATH,
+        help=(
+            "Output path for the 12k natural tokenizer "
+            f"(default {TOKENIZER_V2_NATURAL_PATH}; keeps v1 {TOKENIZER_PATH} "
+            "untouched for completed synthetic runs — review C1)."
+        ),
+    )
+    parser.add_argument(
+        "--tokenizer-16k-out",
+        type=Path,
+        default=TOKENIZER_V2_NATURAL_16K_PATH,
+        help=f"Output path for the 16k natural tokenizer (default {TOKENIZER_V2_NATURAL_16K_PATH}).",
     )
     args = parser.parse_args(argv)
 
@@ -1308,34 +1345,42 @@ def main(argv: list[str] | None = None) -> int:
     corpus_mix_before = _mix_summary(docs)
     _log(f"[corpus] parsed docs={len(docs)} mix={corpus_mix_before}")
 
-    # 3. Dedupe, family split, decontamination (with real eval items — review B5).
+    # Review H4: enforce permitted_uses fail-closed on pretraining docs.
+    for doc in docs:
+        allowed = permitted_by_source.get(doc.source)
+        if not allowed or "pretrain" not in allowed:
+            raise RuntimeError(
+                f"doc {doc.doc_id} from source {doc.source!r} is not permitted for pretrain"
+            )
+
+    # 3. Dedupe, family split, decontamination (with real eval items — review B5/H3).
     exact_unique = len({d.text_sha256 for d in docs})
     deduped, family_map = deduplicate_and_group_families(
         docs, jaccard_threshold=JACCARD_THRESHOLD
     )
-    family_members: dict[str, list[str]] = {}
-    for doc_id, family_id in family_map.items():
-        family_members.setdefault(family_id, []).append(doc_id)
-    multi_families = [m for m in family_members.values() if len(m) > 1]
-    dedupe_report = {
-        "input_docs": len(docs),
-        "exact_duplicate_docs_removed": len(docs) - exact_unique,
-        "after_exact_dedupe_docs": exact_unique,
-        "deduped_docs": len(deduped),
-        "families": len(family_members),
-        "multi_doc_families": len(multi_families),
-        "docs_in_multi_doc_families": sum(len(m) for m in multi_families),
-        "extra_docs_grouped_in_families": sum(len(m) - 1 for m in multi_families),
-        "jaccard_threshold": JACCARD_THRESHOLD,
-    }
-    _log(f"[dedupe] {dedupe_report}")
-
     splits = build_family_splits(deduped, family_map, seed=SEED, ratios=SPLIT_RATIOS)
-    # Build real unseen eval prompts + template strings and decontaminate seen
-    # splits against them (review B5).
+
+    def _permitted_facts_splits(
+        cur_splits: dict[str, list[NaturalDoc]],
+    ) -> dict[str, list[NaturalDoc]]:
+        out: dict[str, list[NaturalDoc]] = {}
+        for split_name, split_docs in cur_splits.items():
+            req = "sft_train_only" if split_name == "train_sft" else "eval_seen_unseen"
+            out[split_name] = [
+                d for d in split_docs if req in permitted_by_source.get(d.source, set())
+            ]
+        return out
+
+    # Build real unseen eval prompts + prompt+answer strings and decontaminate
+    # seen splits against all 4 match conditions in check_split_decontamination
+    # (exact SHA-256, exact normalized text, 8-grams, and 4-7 word spans — review H3).
     eval_templates = json.loads(EVAL_TEMPLATES_PATH.read_text(encoding="utf-8"))
     facts_by_split, facts_stats = extract_natural_facts(
-        splits, family_map, min_consensus=0.80, max_train_facts=1000, seed=SEED
+        _permitted_facts_splits(splits),
+        family_map,
+        min_consensus=0.80,
+        max_train_facts=1000,
+        seed=SEED,
     )
     _, eval_probes = build_natural_sft_and_eval(
         facts_by_split, eval_templates, seed=SEED
@@ -1344,33 +1389,48 @@ def main(argv: list[str] | None = None) -> int:
     for unseen_split in ("dev_unseen", "test_unseen"):
         for probe in eval_probes.get(unseen_split, ()):
             eval_texts.append(probe.prompt)
+            eval_texts.append(f"{probe.prompt} {probe.answer}")
     decontam = check_split_decontamination(
         splits, family_map, eval_texts=eval_texts
     )
     decontam_removed_by_kind: Counter[str] = Counter()
     if not decontam["clean"] and decontam["eval_overlap_count"] > 0:
-        # Decontaminate any seen doc whose text shares an 8-gram with unseen
-        # eval items so unseen splits stay strictly leak-free (review B5).
         from slm.corpus import _normalized_text_variants, _word_tokens
 
+        eval_hashes = {_sha256_text(et) for et in eval_texts}
+        eval_norm_full: set[str] = set()
         eval_ngrams: set[tuple[str, ...]] = set()
+        eval_short_spans: list[str] = []
         for et in eval_texts:
             for var in _normalized_text_variants(et):
+                eval_norm_full.add(var)
                 words = _word_tokens(var)
-                for idx in range(len(words) - 7):
-                    eval_ngrams.add(tuple(words[idx : idx + 8]))
+                if len(words) >= 8:
+                    for idx in range(len(words) - 7):
+                        eval_ngrams.add(tuple(words[idx : idx + 8]))
+                elif len(words) >= 4:
+                    eval_short_spans.append(" " + " ".join(words) + " ")
         for seen_split in ("train_sft", "dev_seen", "test_seen"):
             kept_docs: list[NaturalDoc] = []
             for doc in splits[seen_split]:
-                hit = False
-                for var in _normalized_text_variants(doc.text, lang=doc.lang):
-                    words = _word_tokens(var)
-                    if any(
-                        tuple(words[i : i + 8]) in eval_ngrams
-                        for i in range(len(words) - 7)
-                    ):
-                        hit = True
-                        break
+                hit = doc.text_sha256 in eval_hashes
+                if not hit:
+                    for var in _normalized_text_variants(doc.text, lang=doc.lang):
+                        if var in eval_norm_full:
+                            hit = True
+                            break
+                        words = _word_tokens(var)
+                        if len(words) >= 8 and any(
+                            tuple(words[i : i + 8]) in eval_ngrams
+                            for i in range(len(words) - 7)
+                        ):
+                            hit = True
+                            break
+                        if eval_short_spans and words:
+                            hay = " " + " ".join(words) + " "
+                            if any(sp in hay for sp in eval_short_spans):
+                                hit = True
+                                break
                 if hit:
                     decontam_removed_by_kind[doc.kind] += 1
                     continue
@@ -1384,6 +1444,36 @@ def main(argv: list[str] | None = None) -> int:
     )
     if not decontam["clean"] or decontam["recipe_family_key_overlap_count"] != 0:
         raise RuntimeError(f"split decontamination failed: {decontam}")
+
+    # Review H3: recompute post-decontamination dedupe/family/facts/mix stats
+    # so configs/split_manifest.json never contains stale pre-drop numbers.
+    final_docs = [d for sp in NATURAL_SPLITS for d in splits[sp]]
+    active_family_members: dict[str, list[str]] = {}
+    for d in final_docs:
+        active_family_members.setdefault(family_map[d.doc_id], []).append(d.doc_id)
+    multi_families = [m for m in active_family_members.values() if len(m) > 1]
+    dedupe_report = {
+        "input_docs": len(docs),
+        "exact_duplicate_docs_removed": len(docs) - exact_unique,
+        "after_exact_dedupe_docs": exact_unique,
+        "deduped_docs_before_decontam": len(deduped),
+        "deduped_docs": len(final_docs),
+        "seen_docs_removed_by_decontam": sum(decontam_removed_by_kind.values()),
+        "families": len(active_family_members),
+        "multi_doc_families": len(multi_families),
+        "docs_in_multi_doc_families": sum(len(m) for m in multi_families),
+        "extra_docs_grouped_in_families": sum(len(m) - 1 for m in multi_families),
+        "jaccard_threshold": JACCARD_THRESHOLD,
+    }
+    facts_by_split, facts_stats = extract_natural_facts(
+        _permitted_facts_splits(splits),
+        family_map,
+        min_consensus=0.80,
+        max_train_facts=1000,
+        seed=SEED,
+    )
+    corpus_mix_after_decontam = _split_stats(final_docs)
+    _log(f"[dedupe] {dedupe_report}")
     _log(f"[splits] decontamination={decontam} facts_stats={facts_stats}")
 
     splits_manifest: dict[str, Any] = {}
@@ -1399,7 +1489,9 @@ def main(argv: list[str] | None = None) -> int:
             f"lang={stats['lang']} kind={stats['kind']} sha256={file_info['sha256']}"
         )
 
-    # 4. Tokenizer: train on seen splits only, or verify locked tokenizer (--splits-only).
+    # 4. Tokenizer: train fresh v2 natural tokenizer on seen splits only (review C1).
+    tok_out_path: Path = args.tokenizer_out
+    tok_16k_out_path: Path = args.tokenizer_16k_out
     tok_eligible_splits = {
         split_name: [
             d
@@ -1413,7 +1505,7 @@ def main(argv: list[str] | None = None) -> int:
         max_chars_per_lang=TOKENIZER_MAX_CHARS_PER_LANG,
         seed=SEED,
     )
-    # Review E6: assert actual hash disjointness between tokenizer corpus and unseen splits.
+    # Review E6 / C1: assert actual hash disjointness between tokenizer corpus and unseen splits.
     unseen_hashes = {
         d.text_sha256
         for split_name in ("dev_unseen", "test_unseen")
@@ -1426,22 +1518,47 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     if args.splits_only:
-        if not TOKENIZER_PATH.is_file():
+        if not tok_out_path.is_file():
             raise FileNotFoundError(
-                f"--splits-only requires existing locked tokenizer at {TOKENIZER_PATH}"
+                f"--splits-only requires existing tokenizer at {tok_out_path}"
             )
-        loaded = ByteBPETokenizer.load(TOKENIZER_PATH)
+        if not SPLIT_MANIFEST_PATH.is_file():
+            raise RuntimeError(
+                "--splits-only requires existing split_manifest.json to verify "
+                "unseen split invariance and tokenizer corpus_sha256 (review C1)"
+            )
+        prev_manifest = json.loads(SPLIT_MANIFEST_PATH.read_text(encoding="utf-8"))
+        prev_tok_sha = (
+            prev_manifest.get("tokenizer", {})
+            .get("tokenizer_training_corpus", {})
+            .get("corpus_sha256")
+        )
+        prev_unseen = {
+            sp: prev_manifest.get("splits", {}).get(sp, {}).get("sha256")
+            for sp in ("dev_unseen", "test_unseen")
+        }
+        cur_unseen = {
+            sp: splits_manifest[sp]["sha256"]
+            for sp in ("dev_unseen", "test_unseen")
+        }
+        if prev_tok_sha != tok_meta["corpus_sha256"] or prev_unseen != cur_unseen:
+            raise RuntimeError(
+                "--splits-only refused: unseen splits or tokenizer training corpus "
+                "changed (would leak unseen docs into an older tokenizer — review C1). "
+                "Run without --splits-only to train a fresh tokenizer on the new seen splits."
+            )
+        loaded = ByteBPETokenizer.load(tok_out_path)
         if loaded.vocab_size != DEFAULT_VOCAB_CUT:
             raise RuntimeError(
                 f"loaded tokenizer vocab {loaded.vocab_size} != {DEFAULT_VOCAB_CUT}"
             )
         vocab_table = {}
-        if TOKENIZER_16K_PATH.is_file():
-            bpe_16k = ByteBPETokenizer.load(TOKENIZER_16K_PATH)
+        if tok_16k_out_path.is_file():
+            bpe_16k = ByteBPETokenizer.load(tok_16k_out_path)
             vocab_table = evaluate_vocab_cuts(bpe_16k, splits["dev_seen"])
         _log(
-            f"[tokenizer] kept locked {DEFAULT_VOCAB_CUT} tokenizer at "
-            f"{TOKENIZER_PATH} (sha256={_sha256_file(TOKENIZER_PATH)})"
+            f"[tokenizer] kept verified {DEFAULT_VOCAB_CUT} tokenizer at "
+            f"{tok_out_path} (sha256={_sha256_file(tok_out_path)})"
         )
     else:
         _log(
@@ -1455,9 +1572,9 @@ def main(argv: list[str] | None = None) -> int:
                 f"tokenizer stopped at vocab {bpe_16k.vocab_size}, "
                 f"expected {TRAIN_VOCAB_SIZE}"
             )
-        TOKENIZER_16K_PATH.parent.mkdir(parents=True, exist_ok=True)
-        bpe_16k.save(TOKENIZER_16K_PATH)
-        _log(f"[tokenizer] saved 16k tokenizer -> {TOKENIZER_16K_PATH}")
+        tok_16k_out_path.parent.mkdir(parents=True, exist_ok=True)
+        bpe_16k.save(tok_16k_out_path)
+        _log(f"[tokenizer] saved 16k tokenizer -> {tok_16k_out_path}")
 
         vocab_table = evaluate_vocab_cuts(bpe_16k, splits["dev_seen"])
         for vocab_size in VOCAB_CUTS:
@@ -1474,8 +1591,9 @@ def main(argv: list[str] | None = None) -> int:
             )
 
         final_tok = bpe_16k.truncate(DEFAULT_VOCAB_CUT)
-        final_tok.save(TOKENIZER_PATH)
-        loaded = ByteBPETokenizer.load(TOKENIZER_PATH)
+        tok_out_path.parent.mkdir(parents=True, exist_ok=True)
+        final_tok.save(tok_out_path)
+        loaded = ByteBPETokenizer.load(tok_out_path)
         if loaded.vocab_size != DEFAULT_VOCAB_CUT:
             raise RuntimeError(
                 f"loaded tokenizer vocab {loaded.vocab_size} != {DEFAULT_VOCAB_CUT}"
@@ -1494,13 +1612,13 @@ def main(argv: list[str] | None = None) -> int:
             roundtrip_docs += 1
             roundtrip_chars += len(doc.text)
     _log(
-        f"[tokenizer] verified {DEFAULT_VOCAB_CUT} tokenizer at {TOKENIZER_PATH}; "
+        f"[tokenizer] verified {DEFAULT_VOCAB_CUT} tokenizer at {tok_out_path}; "
         f"round-trip ok for {roundtrip_docs} docs"
     )
 
     # 5. Write manifest (metadata/hashes only, no raw text).
     manifest = {
-        "manifest_version": "2.0",
+        "manifest_version": "2.1",
         "generated_by": "scripts/step4_prepare_corpus.py",
         "splits_only_kept_locked_tokenizer": bool(args.splits_only),
         "seed": SEED,
@@ -1510,6 +1628,7 @@ def main(argv: list[str] | None = None) -> int:
         "eval_templates_sha256": _sha256_file(EVAL_TEMPLATES_PATH),
         "retrieval_registry": _registry_summary(registry),
         "corpus_mix_before_dedupe": corpus_mix_before,
+        "corpus_mix_after_decontam": corpus_mix_after_decontam,
         "parse_summary": parse_summary,
         "dedupe": dedupe_report,
         "facts_extraction_summary": facts_stats,
@@ -1526,16 +1645,20 @@ def main(argv: list[str] | None = None) -> int:
             },
             "trained_vocab_size": TRAIN_VOCAB_SIZE,
             "merges_learned": len(loaded.merges),
-            "tokenizer_16k_file": str(TOKENIZER_16K_PATH),
+            "tokenizer_16k_file": str(tok_16k_out_path),
             "tokenizer_16k_sha256": (
-                _sha256_file(TOKENIZER_16K_PATH)
-                if TOKENIZER_16K_PATH.is_file()
+                _sha256_file(tok_16k_out_path)
+                if tok_16k_out_path.is_file()
                 else None
             ),
             "vocab_cuts": vocab_table,
             "chosen_vocab_size": DEFAULT_VOCAB_CUT,
-            "chosen_tokenizer_file": str(TOKENIZER_PATH),
-            "chosen_tokenizer_sha256": _sha256_file(TOKENIZER_PATH),
+            "chosen_tokenizer_file": str(tok_out_path),
+            "chosen_tokenizer_sha256": _sha256_file(tok_out_path),
+            "synthetic_v1_tokenizer_file": str(TOKENIZER_PATH),
+            "synthetic_v1_tokenizer_sha256": (
+                _sha256_file(TOKENIZER_PATH) if TOKENIZER_PATH.is_file() else None
+            ),
             "roundtrip": {
                 "splits": ["dev_seen", "dev_unseen"],
                 "docs_checked": roundtrip_docs,

@@ -105,7 +105,19 @@ def _require_finite_float(name: str, value: object) -> float:
     return result
 
 
-def _normalize_for_match(text: str, lang: str) -> str:
+_ALREADY_NORM_DECIMAL_RE = re.compile(r"^\d+\.\d+(?:\s+[a-z][a-z ]*)?$", re.IGNORECASE)
+
+
+def _normalize_for_match(text: str, lang: str, *, is_answer: bool = False) -> str:
+    """Normalize text for RAG answer matching without B2 double-normalization.
+
+    When ``is_answer=True`` and ``text`` is already a decimal quantity string
+    (e.g. ``"1.125 sdt"`` from ``NaturalEvalProbe.answer`` in ``lang="id"``),
+    skip ``normalize_quantity_text`` so ``_ID_DOT_THOUSANDS_RE`` never turns
+    ``"1.125"`` into ``"1125"`` (review H2).
+    """
+    if is_answer and _ALREADY_NORM_DECIMAL_RE.match(text.strip()):
+        return normalize_answer(text, lang=lang)
     return normalize_answer(normalize_quantity_text(text, lang=lang), lang=lang)
 
 
@@ -948,7 +960,9 @@ def build_mixed_context_sft(
             if regime == "gold_plus_distractors":
                 gold_positions = family_positions.get(family_id, [])
                 if gold_positions:
-                    answer_norm = _normalize_for_match(answer, lang)
+                    answer_norm = _normalize_for_match(
+                        answer, lang, is_answer=True
+                    )
                     matching = [
                         pos
                         for pos in gold_positions
@@ -1064,7 +1078,7 @@ def evaluate_retrieval(
             if doc_hit_ranks[0] == 1:
                 hits_at_1 += 1
 
-        gold_norm = _normalize_for_match(gold_answer, lang)
+        gold_norm = _normalize_for_match(gold_answer, lang, is_answer=True)
         answer_hit = bool(gold_norm) and any(
             res.chunk.family_id == gold_family_id
             and contains_normalized_answer(
@@ -1156,11 +1170,21 @@ def evidence_faithfulness(
             if not isinstance(ctx, str):
                 raise ValueError("context entries must be str")
             normalized_contexts.append(_normalize_for_match(ctx, lang))
-        predicted_norm = _normalize_for_match(predicted, lang)
+        predicted_norm = _normalize_for_match(
+            predicted, lang, is_answer=True
+        )
         grounded = any(
             contains_normalized_answer(ctx_norm, predicted_norm)
             for ctx_norm in normalized_contexts
         )
+        if not grounded and _ALREADY_NORM_DECIMAL_RE.match(predicted.strip()):
+            predicted_alt = _normalize_for_match(
+                predicted, lang, is_answer=False
+            )
+            grounded = any(
+                contains_normalized_answer(ctx_norm, predicted_alt)
+                for ctx_norm in normalized_contexts
+            )
 
         if grounded:
             grounded_predictions += 1

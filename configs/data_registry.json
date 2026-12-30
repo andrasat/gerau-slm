@@ -7,8 +7,9 @@
     {
       "id": "common_pile_foodista_filtered",
       "name": "Common Pile v0.1 — Foodista Filtered",
-      "url": "https://huggingface.co/datasets/common-pile/foodista_filtered/resolve/main/foodista-dolma-0000.json.gz",
+      "url": "https://huggingface.co/datasets/common-pile/foodista_filtered/resolve/bf2c7aaa2d32be1e7d4d4779a6017407236831de/foodista-dolma-0000.json.gz",
       "card_url": "https://huggingface.co/datasets/common-pile/foodista_filtered",
+      "pinned_revision": "bf2c7aaa2d32be1e7d4d4779a6017407236831de",
       "retrieval_date": "2026-12-28",
       "license": "CC-BY-3.0",
       "commercial_allowed": true,
@@ -24,7 +25,7 @@
         "eval_seen_unseen",
         "rag_seen_only"
       ],
-      "url_stability_note": "Mutable Hugging Face /resolve/main/ URL; download fails closed if expected_sha256 does not match.",
+      "url_stability_note": "Pinned to immutable Hugging Face commit bf2c7aaa2d32be1e7d4d4779a6017407236831de and verified by expected_sha256 before placement.",
       "language": "en",
       "domain": "cooking",
       "byte_size": 33786046
@@ -32,8 +33,9 @@
     {
       "id": "gossminn_wikibooks_cookbook",
       "name": "Wikibooks Cookbook (English parsed JSON)",
-      "url": "https://huggingface.co/datasets/gossminn/wikibooks-cookbook/resolve/main/recipes_parsed.json",
+      "url": "https://huggingface.co/datasets/gossminn/wikibooks-cookbook/resolve/49fb73ea07d2a1380c15197db5589934937457ed/recipes_parsed.json",
       "card_url": "https://huggingface.co/datasets/gossminn/wikibooks-cookbook",
+      "pinned_revision": "49fb73ea07d2a1380c15197db5589934937457ed",
       "retrieval_date": "2026-12-28",
       "license": "CC-BY-SA-4.0",
       "commercial_allowed": true,
@@ -49,16 +51,17 @@
         "eval_seen_unseen",
         "rag_seen_only"
       ],
-      "url_stability_note": "Mutable Hugging Face /resolve/main/ URL; download fails closed if expected_sha256 does not match.",
+      "url_stability_note": "Pinned to immutable Hugging Face commit 49fb73ea07d2a1380c15197db5589934937457ed and verified by expected_sha256 before placement.",
       "language": "en",
       "domain": "cooking",
       "byte_size": 17318587
     },
     {
       "id": "wikimedia_idwikibooks",
-      "name": "Indonesian Wikibooks Dump (idwikibooks-latest)",
-      "url": "https://dumps.wikimedia.org/idwikibooks/latest/idwikibooks-latest-pages-articles.xml.bz2",
+      "name": "Indonesian Wikibooks Dump (idwikibooks-20261201)",
+      "url": "https://dumps.wikimedia.org/idwikibooks/20261201/idwikibooks-20261201-pages-articles.xml.bz2",
       "card_url": "https://id.wikibooks.org/",
+      "pinned_revision": "20261201",
       "retrieval_date": "2026-12-28",
       "license": "CC-BY-SA-4.0",
       "commercial_allowed": true,
@@ -74,7 +77,7 @@
         "eval_seen_unseen",
         "rag_seen_only"
       ],
-      "url_stability_note": "Mutable Wikimedia /latest/ URL; download fails closed if expected_sha256 does not match.",
+      "url_stability_note": "Pinned to dated Wikimedia dump 20261201 (SHA-1 fdf9df904e545078bdb5d433e810e145a5209884) and verified by expected_sha256 before placement.",
       "language": "id",
       "domain": "cooking_and_general",
       "byte_size": 15353327
@@ -82,8 +85,9 @@
     {
       "id": "lorthgyu_indonesian_recipes",
       "name": "LorthGyu Indonesian Recipes (seed set)",
-      "url": "https://huggingface.co/datasets/LorthGyu/indonesian-recipes/resolve/main/data/train.jsonl",
+      "url": "https://huggingface.co/datasets/LorthGyu/indonesian-recipes/resolve/f173142517ea6dbe5dd13f2b64116047c6aa5ba9/data/train.jsonl",
       "card_url": "https://huggingface.co/datasets/LorthGyu/indonesian-recipes",
+      "pinned_revision": "f173142517ea6dbe5dd13f2b64116047c6aa5ba9",
       "retrieval_date": "2026-12-28",
       "license": "MIT",
       "commercial_allowed": true,
@@ -99,6 +103,7 @@
         "eval_seen_unseen",
         "rag_seen_only"
       ],
+      "url_stability_note": "Pinned to immutable Hugging Face commit f173142517ea6dbe5dd13f2b64116047c6aa5ba9 and verified by expected_sha256 before placement.",
       "language": "id",
       "domain": "cooking",
       "byte_size": 168233
@@ -106,8 +111,9 @@
     {
       "id": "wikimedia_wikipedia_id_shard1",
       "name": "Wikimedia Wikipedia 20231101 Indonesian (shard 1 of 3)",
-      "url": "https://huggingface.co/datasets/wikimedia/wikipedia/resolve/main/20231101.id/train-00001-of-00003.parquet",
+      "url": "https://huggingface.co/datasets/wikimedia/wikipedia/resolve/b04c8d1ceb2f5cd4588862100d08de323dccfbaa/20231101.id/train-00001-of-00003.parquet",
       "card_url": "https://huggingface.co/datasets/wikimedia/wikipedia",
+      "pinned_revision": "b04c8d1ceb2f5cd4588862100d08de323dccfbaa",
       "retrieval_date": "2026-12-28",
       "license": "CC-BY-SA-3.0+GFDL",
       "commercial_allowed": true,
@@ -123,6 +129,7 @@
         "eval_seen_unseen",
         "rag_seen_only"
       ],
+      "url_stability_note": "Pinned to immutable Hugging Face commit b04c8d1ceb2f5cd4588862100d08de323dccfbaa and verified by expected_sha256 before placement.",
       "language": "id",
       "domain": "cooking_and_general",
       "byte_size": 146487760
@@ -130,8 +137,9 @@
     {
       "id": "wikimedia_wikipedia_en_shard19",
       "name": "Wikimedia Wikipedia 20231101 English (shard 19 of 41)",
-      "url": "https://huggingface.co/datasets/wikimedia/wikipedia/resolve/main/20231101.en/train-00019-of-00041.parquet",
+      "url": "https://huggingface.co/datasets/wikimedia/wikipedia/resolve/b04c8d1ceb2f5cd4588862100d08de323dccfbaa/20231101.en/train-00019-of-00041.parquet",
       "card_url": "https://huggingface.co/datasets/wikimedia/wikipedia",
+      "pinned_revision": "b04c8d1ceb2f5cd4588862100d08de323dccfbaa",
       "retrieval_date": "2026-12-28",
       "license": "CC-BY-SA-3.0+GFDL",
       "commercial_allowed": true,
@@ -144,6 +152,7 @@
         "pretrain",
         "tokenizer_train_seen_splits"
       ],
+      "url_stability_note": "Pinned to immutable Hugging Face commit b04c8d1ceb2f5cd4588862100d08de323dccfbaa and verified by expected_sha256 before placement.",
       "language": "en",
       "domain": "general",
       "byte_size": 195276969

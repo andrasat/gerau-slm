@@ -144,6 +144,7 @@ NATURAL_MAX_TRAIN_FACTS = 1000
 NATURAL_FACT_SEED = 0
 
 TOKENIZER_PATH = Path("data/processed/tokenizer.json")
+NATURAL_TOKENIZER_PATH = Path("data/processed/tokenizer_v2_natural.json")
 SPLITS_DIR = Path("data/processed/splits")
 EVAL_TEMPLATES_PATH = Path("configs/eval_templates_natural.json")
 FROZEN_MANIFEST_PATH = Path("configs/frozen_eval_manifest.json")
@@ -418,34 +419,57 @@ def _log(message: str) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _load_tokenizer() -> ByteBPETokenizer:
-    if not TOKENIZER_PATH.is_file():
+def tokenizer_path_for_stage(stage: str) -> Path:
+    """Return the locked tokenizer path for ``stage`` (review C1).
+
+    Synthetic runs keep v1 ``data/processed/tokenizer.json`` (91b60984...);
+    natural runs use the v2 natural-only tokenizer trained strictly on frozen
+    v2 seen splits so unseen natural docs never leak into the tokenizer.
+    """
+    if stage == "natural":
+        return NATURAL_TOKENIZER_PATH
+    if stage == "synthetic":
+        return TOKENIZER_PATH
+    raise ValueError(f"unsupported stage for tokenizer lookup: {stage!r}")
+
+
+def _load_tokenizer(stage: str = "synthetic") -> ByteBPETokenizer:
+    tok_path = tokenizer_path_for_stage(stage)
+    if not tok_path.is_file():
         raise FileNotFoundError(
-            f"locked tokenizer missing at {TOKENIZER_PATH}; run Step 4 first"
+            f"locked {stage} tokenizer missing at {tok_path}; run Step 4 first"
         )
-    tokenizer = ByteBPETokenizer.load(TOKENIZER_PATH)
+    tokenizer = ByteBPETokenizer.load(tok_path)
     if tokenizer.vocab_size != LOCKED_VOCAB_SIZE:
         raise RuntimeError(
-            f"locked tokenizer vocab_size={tokenizer.vocab_size}, "
+            f"locked {stage} tokenizer vocab_size={tokenizer.vocab_size}, "
             f"expected {LOCKED_VOCAB_SIZE}"
         )
     return tokenizer
 
 
-REGISTRY_PATH = Path("configs/data_registry.json")
+REGISTRY_PATH = Path(__file__).resolve().parents[1] / "configs" / "data_registry.json"
 
 
 def _load_permitted_uses(
     registry_path: Path = REGISTRY_PATH,
 ) -> dict[str, set[str]]:
+    """Load source ``permitted_uses`` fail-closed (review H4)."""
     if not registry_path.is_file():
-        return {}
+        raise FileNotFoundError(
+            f"dataset registry missing at {registry_path}; cannot enforce permitted_uses"
+        )
     reg = _read_json(registry_path)
-    return {
+    permitted = {
         s["id"]: set(s.get("permitted_uses") or ())
         for s in reg.get("sources", [])
         if isinstance(s, dict) and "id" in s
     }
+    if not permitted:
+        raise RuntimeError(
+            f"dataset registry at {registry_path} contains no source permitted_uses entries"
+        )
+    return permitted
 
 
 def _load_natural_splits(
@@ -511,24 +535,21 @@ def build_natural_bundle() -> NaturalBundle:
         raise RuntimeError(
             f"family reconstruction missing {len(missing)} docs, e.g. {missing[:3]}"
         )
-    # Review B10: enforce split decontamination on every frozen-split load.
-    decontam = check_split_decontamination(splits, family_map)
-    if not decontam["clean"]:
-        raise RuntimeError(
-            f"frozen natural splits failed decontamination on load: {decontam}"
-        )
-
-    # Review B9: enforce permitted_uses from configs/data_registry.json.
+    # Review H4: enforce permitted_uses fail-closed on every loaded natural doc.
     permitted = _load_permitted_uses()
+    unknown_sources = sorted(
+        {d.source for d in all_docs if d.source not in permitted}
+    )
+    if unknown_sources:
+        raise RuntimeError(
+            f"frozen natural splits contain unregistered sources: {unknown_sources}"
+        )
     facts_splits: dict[str, list[NaturalDoc]] = {}
     for split_name, docs in splits.items():
         req_use = "sft_train_only" if split_name == "train_sft" else "eval_seen_unseen"
-        if permitted:
-            facts_splits[split_name] = [
-                d for d in docs if req_use in permitted.get(d.source, set())
-            ]
-        else:
-            facts_splits[split_name] = list(docs)
+        facts_splits[split_name] = [
+            d for d in docs if req_use in permitted[d.source]
+        ]
 
     facts_by_split, facts_stats = extract_natural_facts(
         facts_splits,
@@ -541,6 +562,19 @@ def build_natural_bundle() -> NaturalBundle:
     sft_pairs, eval_probes = build_natural_sft_and_eval(
         facts_by_split, templates, seed=NATURAL_FACT_SEED
     )
+    # Review B10 / H3: enforce split decontamination including unseen eval texts on every load.
+    unseen_eval_texts = [
+        probe.prompt
+        for sp in ("dev_unseen", "test_unseen")
+        for probe in eval_probes.get(sp, ())
+    ]
+    decontam = check_split_decontamination(
+        splits, family_map, eval_texts=unseen_eval_texts
+    )
+    if not decontam["clean"]:
+        raise RuntimeError(
+            f"frozen natural splits failed decontamination on load: {decontam}"
+        )
     templates_sha = _sha256_file(EVAL_TEMPLATES_PATH)
     meta = {
         "family_count": len(set(family_map.values())),
@@ -900,9 +934,21 @@ def build_natural_stage_data(
     tokens: int,
     smoke: bool,
 ) -> StageData:
+    # Review H4: enforce 'pretrain' permitted_uses fail-closed on pretraining splits.
+    permitted = _load_permitted_uses()
+    pretrain_splits: dict[str, list[NaturalDoc]] = {}
+    for split_name, docs in bundle.splits.items():
+        for d in docs:
+            if d.source not in permitted:
+                raise RuntimeError(
+                    f"unregistered source {d.source!r} in natural split {split_name!r}"
+                )
+        pretrain_splits[split_name] = [
+            d for d in docs if "pretrain" in permitted[d.source]
+        ]
     aligned = _aligned_token_budget(tokens)
     packed, stats = build_natural_pretrain_dataset(
-        bundle.splits,
+        pretrain_splits,
         tokenizer,
         context_length=CONTEXT_LENGTH,
         token_budget=aligned,
@@ -1579,7 +1625,7 @@ def _train_sft_and_post_eval(
             "active_non_embedding": params.active_non_embedding,
         },
         "tokenizer": {
-            "path": str(TOKENIZER_PATH),
+            "path": str(tokenizer_path_for_stage(stage)),
             "vocab_size": tokenizer.vocab_size,
             "sha256": tokenizer_sha256,
         },
@@ -2392,7 +2438,7 @@ def run_stage(
         },
         "probe_selection": data.selection,
         "tokenizer": {
-            "path": str(TOKENIZER_PATH),
+            "path": str(tokenizer_path_for_stage(stage)),
             "vocab_size": tokenizer.vocab_size,
             "sha256": tokenizer_sha256,
         },
@@ -2678,7 +2724,11 @@ def _build_meta(
         "eval_dishes_per_bucket": eff.eval_dishes_per_bucket,
         "output_dir": str(eff.output_dir),
         "tokenizer": {
-            "path": str(TOKENIZER_PATH),
+            "path": str(
+                tokenizer_path_for_stage(
+                    "natural" if eff.stage == "natural" else "synthetic"
+                )
+            ),
             "vocab_size": tokenizer.vocab_size,
             "sha256": tokenizer_sha256,
         },
@@ -2764,8 +2814,29 @@ def main(argv: list[str] | None = None) -> int:
         print_manifest_summary(payload, FROZEN_MANIFEST_PATH)
         return 0
 
-    tokenizer = _load_tokenizer()
-    tokenizer_sha256 = _sha256_file(TOKENIZER_PATH)
+    run_synthetic = eff.stage in ("synthetic", "all")
+    run_natural = eff.stage in ("natural", "all")
+
+    syn_tokenizer = _load_tokenizer("synthetic") if run_synthetic else None
+    syn_tokenizer_sha256 = (
+        _sha256_file(tokenizer_path_for_stage("synthetic"))
+        if run_synthetic
+        else None
+    )
+    nat_tokenizer = _load_tokenizer("natural") if run_natural else None
+    nat_tokenizer_sha256 = (
+        _sha256_file(tokenizer_path_for_stage("natural"))
+        if run_natural
+        else None
+    )
+    # Primary tokenizer reference for combined metadata.
+    primary_stage = "synthetic" if run_synthetic else "natural"
+    tokenizer = syn_tokenizer if run_synthetic else nat_tokenizer
+    assert tokenizer is not None
+    tokenizer_sha256 = (
+        syn_tokenizer_sha256 if run_synthetic else nat_tokenizer_sha256
+    )
+    assert tokenizer_sha256 is not None
     corpus = generate_synthetic_corpus(seed=0)
 
     natural_bundle: NaturalBundle | None = None
@@ -2812,15 +2883,14 @@ def main(argv: list[str] | None = None) -> int:
         frozen_info=frozen_info,
     )
 
-    run_synthetic = eff.stage in ("synthetic", "all")
-    run_natural = eff.stage in ("natural", "all")
     exit_code = 0
     synthetic_rep: dict[str, Any] | None = None
 
     if run_synthetic:
+        assert syn_tokenizer is not None and syn_tokenizer_sha256 is not None
         data = build_synthetic_stage_data(
             corpus,
-            tokenizer,
+            syn_tokenizer,
             tokens=eff.synthetic_tokens,
             smoke=eff.smoke,
             eval_dishes_per_bucket=eff.eval_dishes_per_bucket,
@@ -2828,8 +2898,8 @@ def main(argv: list[str] | None = None) -> int:
         synthetic_rep = run_stage(
             "synthetic",
             eff=eff,
-            tokenizer=tokenizer,
-            tokenizer_sha256=tokenizer_sha256,
+            tokenizer=syn_tokenizer,
+            tokenizer_sha256=syn_tokenizer_sha256,
             data=data,
             output_dir=output_dir,
         )
@@ -2854,6 +2924,7 @@ def main(argv: list[str] | None = None) -> int:
             exit_code = 1
 
     if run_natural:
+        assert nat_tokenizer is not None and nat_tokenizer_sha256 is not None
         gate_passed, gate_source = _gate_status(synthetic_rep, output_dir)
         if not gate_passed:
             _log(
@@ -2865,15 +2936,15 @@ def main(argv: list[str] | None = None) -> int:
             natural_bundle = build_natural_bundle()
         data = build_natural_stage_data(
             natural_bundle,
-            tokenizer,
+            nat_tokenizer,
             tokens=eff.natural_tokens,
             smoke=eff.smoke,
         )
         natural_rep = run_stage(
             "natural",
             eff=eff,
-            tokenizer=tokenizer,
-            tokenizer_sha256=tokenizer_sha256,
+            tokenizer=nat_tokenizer,
+            tokenizer_sha256=nat_tokenizer_sha256,
             data=data,
             output_dir=output_dir,
         )
