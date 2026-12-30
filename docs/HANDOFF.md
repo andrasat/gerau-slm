@@ -49,6 +49,8 @@ Learn the whole SLM stack by building a cooking-focused bilingual (English + Ind
 
 ## Next workflow step
 
+**Language-first exploration (2026-12-30):** Read the [behavioral curriculum](2026-12-30-language-first-curriculum.md), [baseline results and review caveats](experiments/2026-12-30-language-and-cue-baselines.md) and [extraction diagnostics](experiments/2026-12-30-extraction-gap-localization.md). These dev-only screens test whether answers follow changed evidence and whether word preferences follow changed sentences. Training arms are proposals, not a replacement for the approved grid.
+
 Before choosing the next experiment, read the [2026-12-30 research assessment](reviews/2026-12-30-research-assessment.md). It explains the gap between direct completion and QA, the limits of the routing evidence, and suggested controls. These are advisory recommendations, not changes to the approved plan.
 
 1. Plan §6 review — done 2026-12-27 (approved with amendments; deferred items in plan §6.8).
