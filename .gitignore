@@ -11,6 +11,7 @@ artifacts/
 /configs/immersion_1a/probes/
 /configs/immersion_controls/cues.json
 /configs/immersion_controls/probes.json
+/configs/immersion_stage_a/*.json
 /docs/reviews/2026-12-30-immersion-sample.md
 dist/
 build/

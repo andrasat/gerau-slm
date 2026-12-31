@@ -2,11 +2,12 @@
 
 Required public API (`src/slm/immersion_train.py`):
   run_training(records, tokenizer, output_dir: Path, *, device='cpu', seed=0,
-               steps=512, isolate_scenes=False) -> dict[str, Any]
+               steps=512, isolate_scenes=False, block_scenes=False) -> dict[str, Any]
   pack_training_rows(records, tokenizer, *, num_rows, seed=0,
                      context_length=256) -> list[dict[str, Any]]
   isolate_packed_batch(rows, records, tokenizer, *, width_multiple=16,
                        count_multiple=8) -> dict[str, Any]
+  scene_segments(input_ids, *, bos_id, pad_id) -> torch.Tensor
   checkpoint_steps(steps: int) -> tuple[int, ...]
 
 L1 (CPU smoke on fixture tokenizer, short steps):
@@ -22,7 +23,13 @@ L1 (CPU smoke on fixture tokenizer, short steps):
   - invalid records/steps/device/isolate_scenes are rejected before writing
   - isolate_scenes=True CPU smoke: same initial weights/config hash changes,
     isolated compute/padding accounting recorded, checkpoints reload
+  - block_scenes=True CPU smoke with same seed/budget as standard: same initial
+    weights, config hash changes, blocked flag in metadata/checkpoints, finite
+    reload; isolate_scenes and block_scenes are mutually exclusive
+  - packed_rows_sha256 present for all modes, deterministic, independent of arm
 L2 (Hypothesis):
+  - scene_segments returns int32 (B, T) cumulative BOS segments with padding
+    mapped to -1, across variable lengths and padding; invalid inputs rejected
   - packed rows contain complete independently shifted BOS..EOS scenes with no
     truncation or drops, pad targets masked, exact per-row accounting, balanced
     round exposures (floor/ceil), input-order invariance and deterministic
@@ -53,6 +60,7 @@ from slm.immersion_train import (
     isolate_packed_batch,
     pack_training_rows,
     run_training,
+    scene_segments,
 )
 from slm.tokenizer import ByteBPETokenizer, ByteTokenizer
 from slm.train import load_model_from_checkpoint
@@ -201,6 +209,9 @@ def test_l1_cpu_smoke_metadata_reload_and_no_clobber(
     assert packing["steps"] == 2
     assert packing["packed_rows"] == 2 * 8
     assert packing["records_per_round"] == 8
+    packed_hash = packing["packed_rows_sha256"]
+    assert isinstance(packed_hash, str) and len(packed_hash) == 64
+    int(packed_hash, 16)
     assert packing["total_input_positions"] == 2 * 8 * 256 == 4096
     assert (
         packing["supervised_tokens"] + packing["padding_tokens"]
@@ -365,6 +376,11 @@ def test_l1_schedule_and_validation_before_writing(
         {"isolate_scenes": 1},
         {"isolate_scenes": "yes"},
         {"isolate_scenes": None},
+        {"block_scenes": 0},
+        {"block_scenes": 1},
+        {"block_scenes": "yes"},
+        {"block_scenes": None},
+        {"isolate_scenes": True, "block_scenes": True},
     ):
         with pytest.raises(ValueError):
             run_training(FIXTURE_RECORDS, fixture_tokenizer, out_dir, **kwargs)
@@ -424,12 +440,17 @@ def test_l1_isolate_scenes_cpu_smoke(
     # Default behavior/metadata stay free of isolation keys.
     assert "isolate_scenes" not in packed
     assert "isolation" not in packed
+    assert "block_scenes" not in packed
     assert meta["isolate_scenes"] is True
     assert meta["config_sha256"] != packed["config_sha256"]
     assert meta["model_config"] == packed["model_config"]
     assert meta["train_config"] == packed["train_config"]
     assert meta["records"] == packed["records"]
     assert meta["packing"] == packed["packing"]
+    assert (
+        meta["packing"]["packed_rows_sha256"]
+        == packed["packing"]["packed_rows_sha256"]
+    )
     assert meta["checkpoint_steps"] == [0, 1]
 
     iso = meta["isolation"]
@@ -508,6 +529,74 @@ def test_l1_isolate_scenes_cpu_smoke(
     assert "isolation" not in meta_packed0["extra"]
     for name_a, p_a in ckpt_packed0.state_dict().items():
         assert torch.equal(p_a, ckpt_iso0.state_dict()[name_a])
+
+
+def test_l1_block_scenes_cpu_smoke(
+    tmp_path: Path, fixture_tokenizer: ByteBPETokenizer
+):
+    standard_dir = tmp_path / "standard"
+    blocked_dir = tmp_path / "blocked"
+    standard = run_training(
+        FIXTURE_RECORDS, fixture_tokenizer, standard_dir, device="cpu", seed=0, steps=1
+    )
+    blocked = run_training(
+        FIXTURE_RECORDS,
+        fixture_tokenizer,
+        blocked_dir,
+        device="cpu",
+        seed=0,
+        steps=1,
+        block_scenes=True,
+    )
+
+    assert "block_scenes" not in standard
+    assert blocked["block_scenes"] is True
+    assert "isolate_scenes" not in blocked
+    assert "isolation" not in blocked
+    assert blocked["config_sha256"] != standard["config_sha256"]
+    assert blocked["model_config"] == standard["model_config"]
+    assert blocked["train_config"] == standard["train_config"]
+    assert blocked["records"] == standard["records"]
+    assert blocked["packing"] == standard["packing"]
+    assert (
+        blocked["packing"]["packed_rows_sha256"]
+        == standard["packing"]["packed_rows_sha256"]
+    )
+    assert blocked["checkpoint_steps"] == standard["checkpoint_steps"] == [0, 1]
+    assert blocked["training"]["all_finite"] is True
+    assert blocked["training"]["losses"] != standard["training"]["losses"]
+
+    ckpt_std0, meta_std0 = load_model_from_checkpoint(
+        Path(standard["checkpoints"][0]["path"]), device="cpu"
+    )
+    ckpt_blk0, meta_blk0 = load_model_from_checkpoint(
+        Path(blocked["checkpoints"][0]["path"]), device="cpu"
+    )
+    ckpt_blk1, meta_blk1 = load_model_from_checkpoint(
+        Path(blocked["checkpoints"][1]["path"]), device="cpu"
+    )
+    assert "block_scenes" not in meta_std0["extra"]
+    assert "isolation" not in meta_blk0["extra"]
+    assert meta_blk0["extra"]["block_scenes"] is True
+    assert meta_blk1["extra"]["block_scenes"] is True
+    assert meta_std0["extra"]["config_sha256"] == standard["config_sha256"]
+    assert meta_blk0["extra"]["config_sha256"] == blocked["config_sha256"]
+    assert meta_blk1["extra"]["loss"] == pytest.approx(
+        blocked["training"]["losses"][-1]
+    )
+
+    # Same seed builds the same initial weights in both modes.
+    for name, param in ckpt_std0.state_dict().items():
+        assert torch.equal(param, ckpt_blk0.state_dict()[name])
+
+    ckpt_blk1.eval()
+    sample = torch.tensor(
+        [[fixture_tokenizer.bos_id, *fixture_tokenizer.encode("Lina presses.")]],
+        dtype=torch.long,
+    )
+    with torch.no_grad():
+        logits = ckpt_blk1(sample)
+    assert torch.isfinite(logits).all()
 
 
 # ---------------------------------------------------------------------------
@@ -791,3 +880,106 @@ def test_l2_isolate_packed_batch_rejects_bad_inputs():
         isolate_packed_batch(rows, records, tokenizer, count_multiple=0)
     with pytest.raises(ValueError):
         isolate_packed_batch([], records, tokenizer)
+
+
+# ---------------------------------------------------------------------------
+# L2: scene segment ids for blocked attention
+# ---------------------------------------------------------------------------
+
+
+def test_l2_scene_segments_examples():
+    bos, pad = 1, 0
+    ids = torch.tensor(
+        [
+            [bos, 5, 6, bos, 7, pad, pad],
+            [5, 6, bos, 7, 8, pad, pad],
+            [pad, bos, 5, pad, bos, 6, pad],
+            [4, 5, 6, 7, 8, 9, 10],
+        ],
+        dtype=torch.long,
+    )
+    segments = scene_segments(ids, bos_id=bos, pad_id=pad)
+    assert segments.dtype == torch.int32
+    assert segments.shape == ids.shape
+    assert segments.tolist() == [
+        [1, 1, 1, 2, 2, -1, -1],
+        [0, 0, 1, 1, 1, -1, -1],
+        [-1, 1, 1, -1, 2, 2, -1],
+        [0, 0, 0, 0, 0, 0, 0],
+    ]
+    assert segments.device == ids.device
+
+    # Input cannot already contain -1, so padding ids never collide with segments.
+    int32_ids = torch.tensor([[bos, 2, pad], [bos, pad, pad]], dtype=torch.int32)
+    segments32 = scene_segments(int32_ids, bos_id=bos, pad_id=pad)
+    assert segments32.dtype == torch.int32
+    assert segments32.tolist() == [[1, 1, -1], [1, -1, -1]]
+
+
+@st.composite
+def segment_cases(draw):
+    batch = draw(st.integers(min_value=1, max_value=4))
+    length = draw(st.integers(min_value=1, max_value=20))
+    bos_id, pad_id = 1, 0
+    rows = draw(
+        st.lists(
+            st.lists(
+                st.integers(min_value=0, max_value=3),
+                min_size=length,
+                max_size=length,
+            ),
+            min_size=batch,
+            max_size=batch,
+        )
+    )
+    return torch.tensor(rows, dtype=torch.long), bos_id, pad_id
+
+
+@TEST_SETTINGS
+@given(case=segment_cases())
+def test_l2_scene_segments_cumulative_bos_and_padding(case):
+    ids, bos_id, pad_id = case
+    segments = scene_segments(ids, bos_id=bos_id, pad_id=pad_id)
+    assert segments.dtype == torch.int32
+    assert segments.shape == ids.shape
+
+    expected: list[list[int]] = []
+    for row in ids.tolist():
+        count = 0
+        expected_row: list[int] = []
+        for token in row:
+            if token == pad_id:
+                expected_row.append(-1)
+            else:
+                if token == bos_id:
+                    count += 1
+                expected_row.append(count)
+        expected.append(expected_row)
+    assert segments.tolist() == expected
+
+    for row_ids, row_segments in zip(ids.tolist(), segments.tolist()):
+        for token, seg in zip(row_ids, row_segments):
+            if token == pad_id:
+                assert seg == -1
+            else:
+                assert seg >= 0
+
+
+def test_l2_scene_segments_rejects_bad_inputs():
+    for bad in ("not-a-tensor", [[1, 2]], torch.tensor([1, 2])):
+        with pytest.raises(ValueError):
+            scene_segments(bad, bos_id=1, pad_id=0)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        scene_segments(torch.tensor([[1.0, 2.0]]), bos_id=1, pad_id=0)
+    with pytest.raises(ValueError):
+        scene_segments(torch.tensor([[True, False]]), bos_id=1, pad_id=0)
+    ids = torch.tensor([[1, 2]], dtype=torch.long)
+    for bad_kwargs in (
+        {"bos_id": True, "pad_id": 0},
+        {"bos_id": 1.0, "pad_id": 0},
+        {"bos_id": -1, "pad_id": 0},
+        {"bos_id": 1, "pad_id": -1},
+        {"bos_id": 1, "pad_id": 1},
+    ):
+        with pytest.raises(ValueError):
+            scene_segments(ids, **bad_kwargs)  # type: ignore[arg-type]

@@ -1,0 +1,48 @@
+{
+ "spec": "3e693b7f4a0bd994e0aa38a9c3e77ad4d2e1e14e8583b4769ffe1840a3bff556",
+ "pilot": "c66db8bf33104ced4a37c156bd88b757033fd2d1f58cbcd8d06b4301cdb146be",
+ "controls": "c1fa3b93f1d3d6df100585dfdca5daa9685f4883899c184055cc61cff24bc31e",
+ "sources": {
+  "actions.json": "e0574787653dbdc2e3aaf5a13d4a6b8f05ef426d33e39595ce18617fcafa19b9",
+  "needs.json": "96f2be9589ddd88a766b8aa8d098a63860115f748d44b49f88db0cd7d5760592",
+  "physical.json": "b606a002e387788744f9b23d8e0b9e20044c853bdbd49f73ae40104141b34333",
+  "quantity.json": "d2eae6bfc33ddbab225379c9d933fdfbd92fae31818430e4052aef2608733c9b",
+  "sensory.json": "3663201c57a59d44ca59d1bcb279ddf3726014faf3d489f68084990e7ee0e46c",
+  "space.json": "9a443d6836e29a0e959cd08819b40f37b366b8a3c866efd7de664860a3646fb2",
+  "time.json": "2032413ec19c16640219431d03c7751fd01e614131c66d4a14ab5d51dc991ac3",
+  "transformations.json": "a854e1c437c39bfcffbe439cf6c8840cbad0b143f161d3dfa4306767f327f777"
+ },
+ "probes": "84d91d2946dec8c8e84d5362177c86c2985f898b45e77ca1585567f60969ef70",
+ "seeds": [
+  0,
+  1,
+  2
+ ],
+ "arms": [
+  "standard",
+  "blocked"
+ ],
+ "audits": {
+  "0": {
+   "active": 979416,
+   "exposures": "ab12c32f44317c5df74c0e641476b19f9cf2519c3eda102e5a86158920fb6e0f",
+   "segments": 30015,
+   "rows_sha256": "e1a7353513a1ba8634193321249869078d7171ce4bf6482680415347a8b70ba2"
+  },
+  "1": {
+   "active": 979599,
+   "exposures": "2344b0339f8f6cefe6eef9dd24ad5ac9e14ecee6bdc843f4f16276ae5ef18af9",
+   "segments": 30019,
+   "rows_sha256": "0f4ad2106f2d6a59c6a923f4340b821a118371c382eb7af89156454c9820d7fd"
+  },
+  "2": {
+   "active": 979257,
+   "exposures": "c31f521911239cc88fbf8f12952f7ebfc7fd99042fe7b197a9ff19e5874aea49",
+   "segments": 30011,
+   "rows_sha256": "8a12ccf76e34e80fc8e87a894cff73f598c7b0254b60d4c95b054a4437480b30"
+  }
+ },
+ "steps": 512,
+ "batch": 8,
+ "context": 256
+}

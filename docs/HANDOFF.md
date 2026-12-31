@@ -2,9 +2,11 @@
 
 Use this to resume on another machine or in a new session.
 
-**Next decision:** [Retrain before redesigning](2026-12-31-learning-foundation-roadmap.md).
-Write the matched block-diagonal attention experiment spec first. No new
-architecture, tokenizer or roadmap runs have been started.
+**[Stage A complete](experiments/2026-12-31-stage-a-packed-attention.md):**
+blocked minus standard +7, +10, 0 fresh primary pairs with BOS; keep standard
+as the reference. Inspect unchanged and backwards choices before new fits.
+No architecture or tokenizer change. [Roadmap B](2026-12-31-learning-foundation-roadmap.md)
+requires separate approval.
 
 ## Repository
 

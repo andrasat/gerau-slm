@@ -49,6 +49,7 @@ __all__ = [
     "isolate_packed_batch",
     "pack_training_rows",
     "run_training",
+    "scene_segments",
 ]
 
 SCHEMA = "immersion-1a-train-v1"
@@ -337,6 +338,61 @@ def pack_training_rows(
     )
 
 
+def scene_segments(
+    input_ids: torch.Tensor, *, bos_id: int, pad_id: int
+) -> torch.Tensor:
+    """Return per-position cumulative BOS segment ids for packed rows.
+
+    ``input_ids`` is a 2-D integer tensor ``(B, T)``. Positions before the first
+    BOS have segment 0; each BOS increments the segment count. Padding positions
+    (input token equal to ``pad_id``) get segment ``-1`` so they attend only to
+    themselves and earlier padding, never to story tokens. Output is int32 for
+    MPS compatibility.
+    """
+    if not isinstance(input_ids, torch.Tensor):
+        raise ValueError(
+            f"input_ids must be a torch.Tensor, got {type(input_ids).__name__}"
+        )
+    if input_ids.ndim != 2:
+        raise ValueError(
+            f"input_ids must be 2D (B, T), got shape {tuple(input_ids.shape)}"
+        )
+    if input_ids.dtype not in (
+        torch.uint8,
+        torch.int8,
+        torch.int16,
+        torch.int32,
+        torch.int64,
+    ):
+        raise ValueError(
+            f"input_ids must have an integer dtype, got {input_ids.dtype}"
+        )
+    bos_id = _require_int("bos_id", bos_id, lo=0)
+    pad_id = _require_int("pad_id", pad_id, lo=0)
+    if bos_id == pad_id:
+        raise ValueError(f"bos_id and pad_id must differ, got {bos_id}")
+    is_bos = (input_ids == bos_id).to(torch.int32)
+    segments = torch.cumsum(is_bos, dim=1)
+    segments = segments.masked_fill(input_ids == pad_id, -1)
+    return segments.to(torch.int32)
+
+
+def _packed_rows_sha256(rows: Sequence[Mapping[str, Any]]) -> str:
+    """Deterministic SHA-256 over ordered packed input/target token rows."""
+    hasher = hashlib.sha256()
+    hasher.update(b"immersion-packed-rows-v1")
+    hasher.update(len(rows).to_bytes(8, "little", signed=False))
+    for row in rows:
+        x = tuple(int(tok) for tok in row["input_ids"])
+        y = tuple(int(tok) for tok in row["target_ids"])
+        if len(x) != len(y):
+            raise RuntimeError("internal packing error: row input/target mismatch")
+        hasher.update(len(x).to_bytes(8, "little", signed=False))
+        hasher.update(np.asarray(x, dtype="<i8").tobytes())
+        hasher.update(np.asarray(y, dtype="<i8").tobytes())
+    return hasher.hexdigest()
+
+
 def _round_up(value: int, multiple: int) -> int:
     return ((value + multiple - 1) // multiple) * multiple
 
@@ -560,6 +616,7 @@ def run_training(
     seed: int = 0,
     steps: int = MAX_STEPS,
     isolate_scenes: bool = False,
+    block_scenes: bool = False,
 ) -> dict[str, Any]:
     """Train fresh Dense-Small on immersion records and write checkpoints.
 
@@ -571,12 +628,21 @@ def run_training(
     With ``isolate_scenes=True`` each batch's packed scenes are unstacked into
     independent right-padded examples (no cross-scene attention) with the same
     loss over active tokens; isolation padding/compute positions are recorded
-    separately. The default ``False`` preserves the original packed run.
+    separately. With ``block_scenes=True`` packed rows are kept unchanged but
+    the model receives :func:`scene_segments` so attention cannot cross scene
+    (or padding) boundaries; the two scene controls are mutually exclusive.
+    The default ``False`` for both preserves the original packed run.
     """
     steps = _require_int("steps", steps, lo=1, hi=MAX_STEPS)
     seed = _require_int("seed", seed, lo=0)
-    if not isinstance(isolate_scenes, bool):
-        raise ValueError(f"isolate_scenes must be a bool, got {isolate_scenes!r}")
+    for flag_name, flag_value in (
+        ("isolate_scenes", isolate_scenes),
+        ("block_scenes", block_scenes),
+    ):
+        if not isinstance(flag_value, bool):
+            raise ValueError(f"{flag_name} must be a bool, got {flag_value!r}")
+    if isolate_scenes and block_scenes:
+        raise ValueError("isolate_scenes and block_scenes are mutually exclusive")
     device_name = _resolve_device(device)
     out_dir = Path(output_dir)
     if out_dir.exists() and not out_dir.is_dir():
@@ -639,6 +705,8 @@ def run_training(
     }
     if isolate_scenes:
         config_basis["isolate_scenes"] = True
+    if block_scenes:
+        config_basis["block_scenes"] = True
     config_sha256 = _sha256_json(config_basis)
 
     # Initialize on CPU, then move to the selected device (no autocast).
@@ -694,6 +762,8 @@ def run_training(
             extra["isolation"] = _summarize_isolation(
                 step_metrics[:completed_steps]
             )
+        if block_scenes:
+            extra["block_scenes"] = True
         sha256 = save_checkpoint(
             path, model, optimizer, train_config, completed_steps, extra=extra
         )
@@ -748,7 +818,15 @@ def run_training(
 
         model.train()
         optimizer.zero_grad(set_to_none=True)
-        logits = model(x)
+        if block_scenes:
+            segment_ids = scene_segments(
+                x,
+                bos_id=int(tokenizer_info["bos_id"]),
+                pad_id=int(tokenizer_info["pad_id"]),
+            )
+            logits = model(x, segment_ids=segment_ids)
+        else:
+            logits = model(x)
         loss = compute_lm_loss(logits, y)
         loss_value = float(loss.detach().item())
         if not math.isfinite(loss_value):
@@ -806,12 +884,14 @@ def run_training(
         raise RuntimeError("internal error: not all checkpoints were written")
     if not _params_all_finite(model):
         raise RuntimeError("non-finite parameters after training")
+    packed_rows_sha256 = _packed_rows_sha256(rows)
     packing = _summarize_rows(rows, sorted_ids, context_length=CONTEXT_LENGTH)
     packing.update(
         {
             "batch_size": BATCH_SIZE,
             "steps": steps,
             "records_per_round": len(sorted_ids),
+            "packed_rows_sha256": packed_rows_sha256,
         }
     )
     final_loss = losses[-1]
@@ -866,4 +946,6 @@ def run_training(
     if isolate_scenes:
         result["isolate_scenes"] = True
         result["isolation"] = _summarize_isolation(step_metrics)
+    if block_scenes:
+        result["block_scenes"] = True
     return result

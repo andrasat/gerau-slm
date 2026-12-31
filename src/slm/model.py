@@ -30,6 +30,35 @@ def _validate_positive_int(name: str, value: object) -> None:
         raise ValueError(f"{name} must be >= 1, got {value}")
 
 
+def scene_attention_mask(segment_ids: torch.Tensor) -> torch.Tensor:
+    """Boolean (B, 1, T, T) attention mask for packed scenes; True is blocked.
+
+    A query position i may attend to key position j only when j <= i (causal)
+    and both positions carry the same segment id.  Equal ids are therefore
+    allowed to attend only causally; different ids (including padding id -1)
+    are fully blocked.  Every query keeps its own diagonal entry allowed.
+    """
+    if not isinstance(segment_ids, torch.Tensor):
+        raise ValueError(
+            f"segment_ids must be a torch.Tensor, got {type(segment_ids).__name__}"
+        )
+    if segment_ids.ndim != 2:
+        raise ValueError(
+            f"segment_ids must be 2D (B, T), got shape {tuple(segment_ids.shape)}"
+        )
+    if segment_ids.dtype not in _INT_DTYPES:
+        raise ValueError(
+            f"segment_ids must have an integer dtype, got {segment_ids.dtype}"
+        )
+    T = segment_ids.shape[1]
+    future = torch.triu(
+        torch.ones(T, T, dtype=torch.bool, device=segment_ids.device),
+        diagonal=1,
+    )
+    different = segment_ids.unsqueeze(2) != segment_ids.unsqueeze(1)
+    return (different | future).unsqueeze(1)
+
+
 class KVCache:
     """Fixed-size static key/value cache for incremental decoding."""
 
@@ -142,10 +171,13 @@ class CausalSelfAttention(nn.Module):
         kv_cache: KVCache | None = None,
         layer_idx: int = 0,
         start_pos: int = 0,
+        blocked_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         B, T, d_model = x.shape
         hd = self.head_dim
         nh = self.n_heads
+        if blocked_mask is not None and kv_cache is not None:
+            raise ValueError("blocked_mask is only supported without kv_cache")
 
         q = self.wq(x).view(B, T, nh, hd).transpose(1, 2)
         k = self.wk(x).view(B, T, nh, hd).transpose(1, 2)
@@ -156,11 +188,28 @@ class CausalSelfAttention(nn.Module):
 
         if kv_cache is None:
             scores = (q @ k.transpose(-2, -1)) / math.sqrt(hd)
-            # Explicit causal mask: position i may only attend to positions <= i.
-            mask = torch.triu(
-                torch.ones(T, T, dtype=torch.bool, device=x.device),
-                diagonal=1,
-            )
+            if blocked_mask is None:
+                # Explicit causal mask: position i may only attend to positions <= i.
+                mask = torch.triu(
+                    torch.ones(T, T, dtype=torch.bool, device=x.device),
+                    diagonal=1,
+                )
+            else:
+                if blocked_mask.dtype != torch.bool:
+                    raise ValueError(
+                        f"blocked_mask must be bool, got {blocked_mask.dtype}"
+                    )
+                if blocked_mask.shape != (B, 1, T, T):
+                    raise ValueError(
+                        f"blocked_mask shape {tuple(blocked_mask.shape)} must be "
+                        f"({B}, 1, {T}, {T})"
+                    )
+                if blocked_mask.device != x.device:
+                    raise ValueError(
+                        f"blocked_mask device {blocked_mask.device} must match "
+                        f"input device {x.device}"
+                    )
+                mask = blocked_mask
             scores = scores.masked_fill(mask, float("-inf"))
             attn = F.softmax(scores, dim=-1)
             attn = self.dropout(attn)
@@ -238,12 +287,14 @@ class TransformerBlock(nn.Module):
         kv_cache: KVCache | None = None,
         layer_idx: int = 0,
         start_pos: int = 0,
+        blocked_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         x = x + self.attn(
             self.norm1(x),
             kv_cache=kv_cache,
             layer_idx=layer_idx,
             start_pos=start_pos,
+            blocked_mask=blocked_mask,
         )
         h = self.norm2(x)
         if isinstance(self.ffn, RoutedFFN):
@@ -262,6 +313,7 @@ class TransformerBlock(nn.Module):
         kv_cache: KVCache | None = None,
         layer_idx: int = 0,
         start_pos: int = 0,
+        blocked_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         out, _ = self.forward_with_aux(
             x,
@@ -269,6 +321,7 @@ class TransformerBlock(nn.Module):
             kv_cache=kv_cache,
             layer_idx=layer_idx,
             start_pos=start_pos,
+            blocked_mask=blocked_mask,
         )
         return out
 
@@ -376,22 +429,73 @@ class TransformerLM(nn.Module):
                     f"token IDs must lie in [0, {self.config.vocab_size}), got range [{lo}, {hi}]"
                 )
 
+    def _validate_segment_ids(
+        self, segment_ids: torch.Tensor, input_ids: torch.Tensor
+    ) -> None:
+        if not isinstance(segment_ids, torch.Tensor):
+            raise ValueError(
+                f"segment_ids must be a torch.Tensor, got {type(segment_ids).__name__}"
+            )
+        if segment_ids.ndim != 2:
+            raise ValueError(
+                f"segment_ids must be 2D (B, T), got shape {tuple(segment_ids.shape)}"
+            )
+        if segment_ids.shape != input_ids.shape:
+            raise ValueError(
+                f"segment_ids shape {tuple(segment_ids.shape)} must match "
+                f"input_ids shape {tuple(input_ids.shape)}"
+            )
+        if segment_ids.dtype not in _INT_DTYPES:
+            raise ValueError(
+                f"segment_ids must have an integer dtype, got {segment_ids.dtype}"
+            )
+        if segment_ids.device != input_ids.device:
+            raise ValueError(
+                f"segment_ids device {segment_ids.device} must match "
+                f"input_ids device {input_ids.device}"
+            )
+
     def forward_with_aux(
-        self, input_ids: torch.Tensor
+        self,
+        input_ids: torch.Tensor,
+        *,
+        segment_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Forward pass returning (logits, aux_loss).
+
+        Optional ``segment_ids`` is an integer (B, T) tensor on the same device
+        as ``input_ids``.  Equal ids may attend only causally; different ids
+        (including padding id -1) cannot attend to each other.  When omitted
+        the standard causal path is unchanged.  Full uncached sequences only.
+        """
         self._validate_input_ids(input_ids)
+        blocked_mask = None
+        if segment_ids is not None:
+            self._validate_segment_ids(segment_ids, input_ids)
+            blocked_mask = scene_attention_mask(segment_ids)
         ids = input_ids.long() if input_ids.dtype != torch.long else input_ids
         x = self.tok_emb(ids)
         total_aux = torch.zeros((), dtype=torch.float32, device=x.device)
         for i, block in enumerate(self.blocks):
-            x, aux = block.forward_with_aux(x, token_ids=ids, layer_idx=i)
+            x, aux = block.forward_with_aux(
+                x,
+                token_ids=ids,
+                layer_idx=i,
+                blocked_mask=blocked_mask,
+            )
             total_aux = total_aux + aux
         x = self.norm_f(x)
         logits = self.lm_head(x)
         return logits.float(), total_aux
 
-    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
-        logits, _ = self.forward_with_aux(input_ids)
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        *,
+        segment_ids: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Forward pass returning logits; see ``forward_with_aux`` for segment_ids."""
+        logits, _ = self.forward_with_aux(input_ids, segment_ids=segment_ids)
         return logits
 
     def allocate_kv_cache(self, batch_size: int = 1) -> KVCache:

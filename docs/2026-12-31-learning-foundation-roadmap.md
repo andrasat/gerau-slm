@@ -37,7 +37,11 @@ paired seeds (47 vs 54 new-wording successes across 96 pair-seed observations).
 That tests a specific way of recombining cues, not all educational diversity.
 Do not compare those percentages directly to the table above.
 
-## A. Establish a training baseline — next, not yet run
+## A. Establish a training baseline — complete
+
+[Stage A results](experiments/2026-12-31-stage-a-packed-attention.md):
+retain standard attention as the reference; blocking did not clear the
+three-seed screen.
 
 1. **Separate the stories without changing batch shape.** Compare the
    existing causal mask with a block-diagonal causal mask: a token may
