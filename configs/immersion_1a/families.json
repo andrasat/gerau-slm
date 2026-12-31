@@ -1,0 +1,58 @@
+{
+  "physical": {
+    "contrast": ["firm", "soft"],
+    "everyday": ["seat_cushion", "toy_ball", "mattress"],
+    "food": ["apple_slice", "pear_ripeness", "bread_crust", "butter_temperature", "boiled_potato"],
+    "transfer_everyday": ["garden_soil", "modeling_clay"],
+    "transfer_food": ["steamed_carrot", "ripe_avocado"]
+  },
+  "sensory": {
+    "contrast": ["sweet", "sour"],
+    "everyday": ["lemonade", "fruit_candy", "picnic_grapes"],
+    "food": ["salad_dressing", "berry_sauce", "mango_chutney", "yogurt_bowl", "tamarind_dip"],
+    "transfer_everyday": ["herbal_tea", "picnic_pickles"],
+    "transfer_food": ["tomato_relish", "plum_jam"]
+  },
+  "space": {
+    "contrast": ["inside", "outside"],
+    "everyday": ["pencil_case", "marble_box", "letter_envelope"],
+    "food": ["spoon_drawer", "rice_jar", "bread_tin", "egg_carton", "cookie_bag"],
+    "transfer_everyday": ["keys_backpack", "shoes_tent"],
+    "transfer_food": ["tea_caddy", "onion_basket"]
+  },
+  "quantity": {
+    "contrast": ["more", "less"],
+    "everyday": ["water_cups", "bead_bags", "sand_buckets"],
+    "food": ["flour_bowls", "sugar_jars", "milk_jugs", "peas_plates", "oil_bottles"],
+    "transfer_everyday": ["coins_purses", "paint_pots"],
+    "transfer_food": ["lentil_sacks", "soup_pans"]
+  },
+  "time": {
+    "contrast": ["first", "last"],
+    "everyday": ["swing_turns", "bus_arrival", "race_finish"],
+    "food": ["wash_rice_chop_onion", "set_table_fill_pitcher", "peel_pear_slice_melon", "brew_tea_make_toast", "weigh_sugar_crack_eggs"],
+    "transfer_everyday": ["bell_and_whistle", "lights_switch_off"],
+    "transfer_food": ["knead_dough_grate_cheese", "pack_lunch_fill_bottle"]
+  },
+  "actions": {
+    "contrast": ["cut", "fold"],
+    "everyday": ["wrapping_paper", "cloth_ribbon", "card_stock"],
+    "food": ["flatbread", "pastry_sheet", "banana_leaf", "nori_sheet", "thin_omelet"],
+    "transfer_everyday": ["felt_sheet", "thin_metal_foil"],
+    "transfer_food": ["lettuce_wrap", "pasta_dough"]
+  },
+  "transformations": {
+    "contrast": ["liquid", "solid"],
+    "everyday": ["ice_in_glass", "candle_wax", "snowball"],
+    "food": ["freezer_water", "chocolate", "coconut_oil", "frozen_broth", "fruit_sorbet"],
+    "transfer_everyday": ["molten_glass", "melted_crayon"],
+    "transfer_food": ["melted_ghee", "setting_agar"]
+  },
+  "needs": {
+    "contrast": ["hungry", "thirsty"],
+    "everyday": ["after_play", "hiking_break", "school_recess"],
+    "food": ["family_table", "breakfast_counter", "buffet_choice", "preparing_supper", "bakery_visit"],
+    "transfer_everyday": ["waking_from_nap", "train_trip"],
+    "transfer_food": ["packing_picnic", "cafe_order"]
+  }
+}

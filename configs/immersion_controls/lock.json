@@ -1,0 +1,15 @@
+{
+ "repeat": "453bb9e5f6c404bbdd9de29b8493166767ed857aec507e2ad4ff5308a61b1547",
+ "vary": "55d50292cc8559c3a44c5ce01b45b813d456f4c9774466aab202d80001c86f7c",
+ "probes": "7746a3419fe766caa149052c370a350f7e07deae1b5c0f81bb96e6f0c11f0055",
+ "seeds": [
+  0,
+  1,
+  2
+ ],
+ "pilot": "c66db8bf33104ced4a37c156bd88b757033fd2d1f58cbcd8d06b4301cdb146be",
+ "sources": {
+  "cues.json": "5ba655a8461eac90e5ac63439fef57dbc146df74ecbfc5f598bbdf42495b6a09",
+  "probes.json": "5878793dddb451a416b58af82ed79ecb2312aa614d536303ccaff0694828ba21"
+ }
+}

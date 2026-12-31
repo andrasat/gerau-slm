@@ -16,6 +16,74 @@ diagnostics below supplement the [approved design](superpowers/specs/2026-12-20-
 they do not replace the routing comparison, authorize new data, or change the
 sealed evaluation. Neither baseline requires new training.
 
+## Agreed direction for the next pilot: immersion first, bilingual from day one
+
+Start English and Indonesian together, but delay explicit concept exercises
+and supervised QA. Use ordinary next-token learning on separate, natural
+passages covering overlapping objects, actions and experiences (A + C).
+Balance exposure by measured tokens and concept coverage, not sentence count.
+Alignment means shared subject matter, not mandatory sentence translations.
+
+**Agreed scope:** Give Gerau a small, coherent everyday world with an emphasis
+on food and cooking. Include non-kitchen scenes when they provide another
+way to encounter a useful relationship. For example, a towel drying in the
+sun and washed lettuce drying on a rack both illustrate moisture loss.
+Reserve some new applications of familiar relationships for transfer checks.
+
+**Agreed corpus choice: hybrid.** The proposed order is synthetic first,
+then human-written text. Start with varied original EN/ID scenes, not one
+template per concept. Introduce short, source-checked human passages about
+the same experiences, increasing their share while retaining some earlier
+scenes for review. Both stages are immersion, not supervised QA.
+
+Measure association on fresh wording before and after the transition.
+Keep assessment passages, translations and close variants out of training.
+To isolate the effect of order, compare against the same passages mixed from
+the beginning at equal token and exposure budgets. The mix, transition
+point and budget remain open. Check provenance, permitted uses and human
+authorship before including any natural source.
+
+See the [Stage 1A synthetic immersion specification](superpowers/specs/2026-12-30-stage1a-synthetic-immersion.md)
+for the approved corpus, assessment and training budget.
+
+**Review decision:** The [initial 32 pairs](reviews/2026-12-30-immersion-expansion.md)
+were accepted as simple, realistic material for the controlled phase.
+Indonesian can sound like schoolbook prose here; do not take this as a
+target for conversational usage. Preserve four perspectives across languages:
+explicit association, observation, behavior and implied consequences. A
+hungry child may request a snack in one passage and eat rice in another.
+Both languages should cover both responses, not assign one to each language.
+
+### Starter concept inventory (draft)
+
+Design the experiences first, then derive English and Indonesian vocabulary
+from natural passages. These rows are for corpus authors, not lessons or QA
+examples to show the model. They do not prescribe a teaching order.
+
+| Relationship | Everyday scene | Kitchen scene | What to vary |
+|---|---|---|---|
+| Temperature and change | A warm bath cools over time | Soup cools in a bowl | Same object, different starting temperatures |
+| Texture and pressure | A cushion yields under a hand | Cooked apple yields under a spoon | Same fruit, fresh or cooked |
+| Moisture and drying | A wet towel dries in the breeze | Washed lettuce dries on a rack | Same material, wet or dry |
+| Location and containment | A pencil moves from a bag to a desk | A spoon moves from a bowl to a drawer | Reverse the direction of movement |
+| Quantity and transfer | A child pours water between cups | A cook pours milk from a jug into a pan | Swap the source and receiving containers |
+| Sequence and duration | Two children take turns on a swing | Garlic and rice cook for different lengths of time | Vary which action starts first and which lasts longer |
+
+For each relationship reserve a separate application for assessment before
+writing training passages. Track which entity has which property, what changed
+and what stayed fixed. Vary names, surface wording and incidental properties
+independently of the outcome where plausible. Review coverage in both languages.
+
+**Proposed sensory-description contrast:** describe a fresh apple resisting
+pressure, then softened apple yielding under a spoon. Vary color and taste
+independently so color alone is not a reliable shortcut. Compare lists of
+properties with short scenes containing the same facts at matched exposure.
+Use unseen wording to test whether changing the object's state reverses
+the preferred continuation. Test each language separately; withhold selected
+associations in one language to distinguish transfer from repeated exposure.
+These are text associations, not evidence of perception or infant-like learning.
+This records a preference and test idea, not a training run or design change.
+
 ## The behavioral question
 
 Suppose a learner reads: “Fry the garlic for 2 minutes, then cook the rice

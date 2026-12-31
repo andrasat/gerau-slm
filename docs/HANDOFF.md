@@ -1,6 +1,10 @@
-# Handoff / current state — 2026-12-30
+# Handoff / current state — 2026-12-31
 
 Use this to resume on another machine or in a new session.
+
+**Next decision:** [Retrain before redesigning](2026-12-31-learning-foundation-roadmap.md).
+Write the matched block-diagonal attention experiment spec first. No new
+architecture, tokenizer or roadmap runs have been started.
 
 ## Repository
 
@@ -48,6 +52,8 @@ Learn the whole SLM stack by building a cooking-focused bilingual (English + Ind
 - **Mandatory Step 2 Ryzen 5 3600 target-PC benchmark gate NOT yet run** (dev-Mac pilot ran `dev-only`; user waived the Ryzen gate for M4 Pro dev-only Step 7 runs while keeping the target-PC run mandatory for authoritative 100 tok/s, latency, quantization, and target run-cap claims).
 
 ## Next workflow step
+
+**Stage 1A immersion:** [Seed 0 complete](experiments/2026-12-31-immersion-seed-0.md), +6/64 primary pairs per language. [Diagnostics](experiments/2026-12-31-immersion-diagnostics.md) found wording sensitivity. [Follow-up controls](experiments/2026-12-31-immersion-controls.md): varying cue assignments did not consistently help; isolated training improved seed-0 new wording, pending replication. Keep BOS sensitivity and BPE coverage separate from learning. Separate from `SPEC-CAP-1` Stage 1A.
 
 **Language-first exploration (2026-12-30):** Read the [behavioral curriculum](2026-12-30-language-first-curriculum.md), [baseline results and review caveats](experiments/2026-12-30-language-and-cue-baselines.md) and [extraction diagnostics](experiments/2026-12-30-extraction-gap-localization.md). These dev-only screens test whether answers follow changed evidence and whether word preferences follow changed sentences. Training arms are proposals, not a replacement for the approved grid.
 

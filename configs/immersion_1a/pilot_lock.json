@@ -1,0 +1,28 @@
+{
+  "spec": "SPEC-IMM-1A",
+  "seed0_approved": true,
+  "tokenizer_sha256": "91b6098424594d8d33c74b2919047159b3f92a2928c34774655124984a06c7c9",
+  "sources": {
+    "en.json": "fd7ec7a188f7e3f497eac1127166d0c500d8728c011a25aeb6e0870ca57176aa",
+    "families.json": "1284b8a2f43120a13fbf534c2d1ec5eb4d387a18d42b6069c51569b29b63dadc",
+    "id.json": "e0cff41302a5a251bff6f8ecfde6728e4ef455131e5eee8265f0e54e91d58407",
+    "probes/actions.json": "13e76e5e5adb694f2ce97290587d02e5689cfb30d05541914b6f6d0db792ba09",
+    "probes/needs.json": "c307e67244417a2e7b188c8432df89e35a7dc525f4dbcd72e2625f362d688be4",
+    "probes/physical.json": "8419124a65e7881c3b03ca581e12f3f2d56d28e837c05af345e0b02112694336",
+    "probes/quantity.json": "b04e47dbd4b73f36ec3d2a408005a021ee1c3dc4de4785407d261e6168265aa9",
+    "probes/sensory.json": "c11b9647d56222c527c7f65386980871a522903a1790dd5229cb1939f97ff921",
+    "probes/space.json": "5ac3aad4e3f8e9494384371770da3a2be916ec46906fe012039534ef2a4c2ae6",
+    "probes/time.json": "0e7848695c978d9752b152e3ccc02a90f5efa19fae15fa23d885b7a684fd2ca4",
+    "probes/transformations.json": "d2c9d800f36008d7a39f40490a0011dca3693f0d454894255a3c69739afb0efa",
+    "scenes/actions.json": "b0ebd480717811e3baed7dea7eb6f050c73463fdb1e3c44a4f211f49a4741927",
+    "scenes/needs.json": "266c017c7173c786f3e8a8ad19a12c42337f469b1e79c881486eb5edfd3de5bb",
+    "scenes/physical.json": "96db0e299966c85300f8bc5f1a00a9e78506f93adc0b0e17339e5badb255edfa",
+    "scenes/quantity.json": "4a88014d58328675abaa932fe0cc604e832851f3067a6fa0d9957afd4dcaa9f2",
+    "scenes/sensory.json": "24b7232656cb40f1201dd05debe7226d77a0308183a6fec036634090a4f655c2",
+    "scenes/space.json": "71ff9614b8ade657991eb4f03f561084052fffb4afa8e2c1ed383d1dde23d7c8",
+    "scenes/time.json": "363eaf3c353d091d7ff9e514eb1b640432cd4f4b488977b063c944a749d6c215",
+    "scenes/transformations.json": "3d1c419fd9fb079399cbfe7db7514037892209fa64999340905d893b1a5b8939"
+  },
+  "corpus_records_sha256": "1fe7a4afab110b931054c40613ad14cfc74c7436c83590dd05474a27e77ec1d1",
+  "probes_records_sha256": "beca4defb5c8f119902a223c58e00608e1ed1da7c90c1b61ac02a01a53066151"
+}

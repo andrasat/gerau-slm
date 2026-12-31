@@ -4,6 +4,14 @@ __pycache__/
 .pytest_cache/
 data/
 artifacts/
+# Immersion text and rendered sample are not cleared for redistribution.
+/configs/immersion_1a/en.json
+/configs/immersion_1a/id.json
+/configs/immersion_1a/scenes/
+/configs/immersion_1a/probes/
+/configs/immersion_controls/cues.json
+/configs/immersion_controls/probes.json
+/docs/reviews/2026-12-30-immersion-sample.md
 dist/
 build/
 *.egg-info/
