@@ -1,14 +1,21 @@
 # Handoff / current state — 2026-12-31
 
 Use this to resume on another machine or in a new session.
+See [research checkpoints](RESEARCH_CHECKPOINTS.md) for findings, decisions
+and the local Stage A model inventory.
 
 **[Stage A complete](experiments/2026-12-31-stage-a-packed-attention.md):**
 blocked minus standard +7, +10, 0 fresh primary pairs with BOS; keep standard
 as the reference. [Response diagnostics](experiments/2026-12-31-stage-a-response-diagnostics.md)
 found neither arm consistently tracked the requested vessel across both
-amount orders. Next: separate number ordering from vessel tracking.
-No architecture or tokenizer change. [Roadmap B](2026-12-31-learning-foundation-roadmap.md)
-requires separate approval.
+amount orders. [Component checks](experiments/2026-12-31-quantity-components.md)
+found strong exact-prefix recall but weak single-amount restatement and
+ordering. [Order vs recall](experiments/2026-12-31-order-and-recall.md)
+confirmed both arms learned bilingual SVO and reversed EN/ID modifier order
+(beating word bigrams in ID) while failing single-actor object restatement
+and two-actor binding — showing weak restatement is general, not numerical.
+Next proposal: matched restatement/binding control or [Roadmap B](2026-12-31-learning-foundation-roadmap.md),
+not yet run (requires approval). No architecture or tokenizer change.
 
 ## Repository
 
