@@ -19,17 +19,15 @@ of recall quality, footprint and latency on the target CPU.
 | [Response and vessel swaps](experiments/2026-12-31-stage-a-response-diagnostics.md) · `3d10f0c` | More correct reversals came with more backwards reversals. Neither arm solved all four variants in any quantity set. Separate copying, binding and ordering. |
 | [Quantity components](experiments/2026-12-31-quantity-components.md) | Both arms scored 66/66 on exact training prefixes but near 50% on single-amount restatement. Only one English training pair and no Indonesian pair explicitly compared two stated counts. The evidence does not isolate an architectural defect. |
 | [Local word order vs actor–object recall](experiments/2026-12-31-order-and-recall.md) | Both arms learned bilingual SVO (190/192 std, 177/192 blk) and reversed EN Adj-N vs ID N-Adj order (88/96 std, 82/96 blk in ID vs 4/32 word bigram), yet failed non-numerical single-actor restatement (7/96, 8/96) and two-actor binding (0/96 four-way). Weak restatement is general, not numerical. |
-| [Matched restatement & binding control](experiments/2026-12-31-restatement-binding.md) | Screen failed (`+3, −4, −1` on `/208` held-out two-entity pairs; `0/312` four-way in both arms). Post-hoc training check exposed the root cause: at 512 steps (~22% share, 12k vocab), `bind` only reached `52.1%`/`52.9%` even on its own reversible two-entity training slots (while starting to separate on single-entity slots at `69.3%`/`67.9%`). |
+| [Matched restatement & binding control](experiments/2026-12-31-restatement-binding.md) · `af3c126` | Screen failed (`+3, −4, −1` on `/208` held-out two-entity pairs; `0/312` four-way in both arms). Post-hoc training check exposed the root cause: at 512 steps (~22% share, 12k vocab), `bind` only reached `52.1%`/`52.9%` even on its own reversible two-entity training slots (while starting to separate on single-entity slots at `69.3%`/`67.9%`). |
+| [Reversible-binding acquisition threshold](experiments/2026-12-31-acquisition-threshold.md) | Extending to 2,048 steps drove **all four** seed-0 arms (`control`, `bind`, `bind_active_vocab`, `bind_dense`) to `144/144` (`72/72` pairs, `nll=0.002–0.016`) on two-entity training slots, ruling out unused-vocab drag (`0.00000` drift) as the copying blocker — yet held-out four-way transfer stayed `0/104`. Swapping `S1 ↔ S2` collapsed all four arms from `144/144` to `13–24/144` (`83–91%` backwards), proving gradient descent exploited a **fixed mention-order shortcut** (`entity → slot 1/2`) instead of content-addressed identity matching. |
 
-**Next decision:** before designing more curricula or changing architecture,
-isolate what prevents `Dense-Small` from crossing the reversible-binding
-acquisition threshold on training passages themselves — specifically test
-(a) **optimization/exposure horizon & binding signal share** (whether longer
-training or higher reversible-binding density crosses >90% training
-acquisition and triggers held-out transfer), and/or (b) **[Roadmap B](2026-12-31-learning-foundation-roadmap.md)**
-(whether the 12k tied vocab with ~79% unused rows suppresses induction/binding
-circuit formation). Reconnect any confirmed acquisition gain to bilingual
-cooking facts.
+**Next decision:** close the mention-order shortcut by balancing `(e1, e2)` and
+`(e2, e1)` equally in training (50% slot 1 / 50% slot 2 for every entity, and
+uncorrelated slots in `control`), then test at 2,048 steps whether `Dense-Small`
+acquires genuine content-addressed entity-matching binding that survives
+`S1 ↔ S2` swaps and transfers to held-out actors, vessels, number pairs, and
+bilingual cooking facts (`four /104`).
 
 ## Local evidence to retain
 

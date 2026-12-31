@@ -4,17 +4,20 @@ Use this to resume on another machine or in a new session.
 See [research checkpoints](RESEARCH_CHECKPOINTS.md) for findings, decisions
 and the local Stage A model inventory.
 
-**[Stage A & SPEC-IMM-R complete](experiments/2026-12-31-restatement-binding.md):**
+**[Stage A, SPEC-IMM-R & SPEC-IMM-ACQ complete](experiments/2026-12-31-acquisition-threshold.md):**
 Stage A retained standard packed attention (`+7, +10, 0`). [Order vs recall](experiments/2026-12-31-order-and-recall.md)
 confirmed bilingual word order beats word bigrams in ID while non-numerical
-restatement still fails. [Matched restatement & binding (`SPEC-IMM-R`)](experiments/2026-12-31-restatement-binding.md)
-failed the transfer screen (`+3, −4, −1` on `/208` held-out two-entity pairs,
-`0/312` four-way) because `bind` only reached `52.1%`/`52.9%` even on its own
-reversible two-entity training passages at 512 steps (while reaching `69.3%`/
-`67.9%` on single-entity training slots). Next decision: isolate the
-reversible-binding acquisition threshold (horizon/signal density and/or
-[Roadmap B](2026-12-31-learning-foundation-roadmap.md) vocab/embedding check),
-pending approval. No architecture or tokenizer change.
+restatement fails. [`SPEC-IMM-R`](experiments/2026-12-31-restatement-binding.md)
+showed 512 steps was below training acquisition (`52.1%`/`52.9%`).
+[`SPEC-IMM-ACQ`](experiments/2026-12-31-acquisition-threshold.md) extended to
+2,048 steps (seed 0 across `control`, `bind`, `bind_active_vocab`, `bind_dense`):
+all four arms hit `144/144` (`72/72` pairs) on training slots, proving
+`Dense-Small` builds strong in-context slot-copying circuits, but swapping
+`S1 ↔ S2` collapsed all four to `13–24/144` (`83–91%` backwards) — catching a
+Clever-Hans mention-order shortcut (`entity → fixed slot 1/2`) that prevented
+held-out four-way transfer (`0/104`). Next decision: close the mention-order
+shortcut (50/50 balanced entity order) and test true content-addressed binding
+at 2,048 steps. No architecture or tokenizer change.
 
 ## Repository
 
