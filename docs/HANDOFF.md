@@ -4,20 +4,22 @@ Use this to resume on another machine or in a new session.
 See [research checkpoints](RESEARCH_CHECKPOINTS.md) for findings, decisions
 and the local Stage A model inventory.
 
-**[Stage A, SPEC-IMM-R & SPEC-IMM-ACQ complete](experiments/2026-12-31-acquisition-threshold.md):**
+**[Stage A, SPEC-IMM-R, SPEC-IMM-ACQ & SPEC-IMM-BIND2 complete](experiments/2026-12-31-balanced-binding.md):**
 Stage A retained standard packed attention (`+7, +10, 0`). [Order vs recall](experiments/2026-12-31-order-and-recall.md)
 confirmed bilingual word order beats word bigrams in ID while non-numerical
 restatement fails. [`SPEC-IMM-R`](experiments/2026-12-31-restatement-binding.md)
-showed 512 steps was below training acquisition (`52.1%`/`52.9%`).
-[`SPEC-IMM-ACQ`](experiments/2026-12-31-acquisition-threshold.md) extended to
-2,048 steps (seed 0 across `control`, `bind`, `bind_active_vocab`, `bind_dense`):
-all four arms hit `144/144` (`72/72` pairs) on training slots, proving
-`Dense-Small` builds strong in-context slot-copying circuits, but swapping
-`S1 ↔ S2` collapsed all four to `13–24/144` (`83–91%` backwards) — catching a
-Clever-Hans mention-order shortcut (`entity → fixed slot 1/2`) that prevented
-held-out four-way transfer (`0/104`). Next decision: close the mention-order
-shortcut (50/50 balanced entity order) and test true content-addressed binding
-at 2,048 steps. No architecture or tokenizer change.
+showed 512 steps was below training acquisition (`52%`). [`SPEC-IMM-ACQ`](experiments/2026-12-31-acquisition-threshold.md)
+extended to 2,048 steps and caught a Clever-Hans fixed mention-order shortcut
+(`144/144 → 13–24/144` on `S1 ↔ S2` swap). [`SPEC-IMM-BIND2`](experiments/2026-12-31-balanced-binding.md)
+closed that shortcut cleanly (`control_bal_2048` flat at `293/576`, `3/144`
+four-way; both `bind` arms hit `256/256` = `64/64` four-way on order-balanced
+`two_object` training sets), **yet** recombining the exact same 8 training
+actors & 8 objects into unseen pairs collapsed to `0–2/32` four-way (`0/104`
+held-out four-way) — proving **finite-exemplar string memorization** (~80×
+repeats of 576 passages). Next decision: test a **high-diversity, single-pass
+(non-repeating) combinatorial binding stream** so exemplar memorization is
+impossible and content-addressed induction must emerge. No architecture or
+tokenizer change.
 
 ## Repository
 
