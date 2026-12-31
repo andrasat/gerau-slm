@@ -4,29 +4,27 @@ Use this to resume on another machine or in a new session.
 See [research checkpoints](RESEARCH_CHECKPOINTS.md) for findings, decisions
 and the local Stage A model inventory.
 
-**[Developmental curriculum unlocks token-agnostic QK key matching (`SPEC-IMM-CURRIC`)](experiments/2026-12-31-curriculum-open-binding.md):**
-Following [`SPEC-IMM-IND`](experiments/2026-12-31-induction-emergence.md)
-(Phase-2 induction on `20 × 4 × 240`, `64/64 = 100%` zero-shot targets,
-rank-20 QK) and [`SPEC-IMM-OPEN`](experiments/2026-12-31-open-key-value-binding.md)
-(`274 × 16` from scratch stayed in Phase 1 at step 4,096),
-**[`SPEC-IMM-CURRIC`](experiments/2026-12-31-curriculum-open-binding.md)**
-compared a 2-stage developmental curriculum (`curric_bind_8192`: Stage 1
-`20 × 4` nucleation → Stage 2 `274 × 16` expansion) against matched
-`curric_control_8192` and equal-compute `flat_bind_8192` (`8,192` steps,
-identical `step_0` init and single cosine LR curve, `0` duplicates, seed 0,
-L0 dev-only): **`curric_bind_8192` passed open-stream induction
-(`240/256 = 93.8%`, `54/64` four-way)** across brand-new Stage-2 actors
-(`124/128`) and 200 1-tok entity keys (`116/128`), achieving **`63/64`
-(`98.4%`, `15/16` 4w, peak `64/64`) on zero-shot held-out actors**,
-**`107/128` (`83.6%`, `18/32` 4w, post-hoc) on zero-shot 1-tok keys
-(`cup/bowl/plate/pan`)**, and **`52/64` (`81.3%`, `+7/16` 4w vs control, 1 shy
-of `+8` Rule-2 trigger) on double-zero-shot `dbl0_familiar_object`**.
-Equal-compute `flat_bind_8192` stayed stuck in Phase 1 until step `7,168` and
-failed Rule 1 (`174/256`, `u_entity=0/32` 4w), yet its `2×` longer exposure
-to all 16 frames yielded **`20/64` (`+14` vs control) on novel-wording
-`transfer_object`** vs `curric_bind_8192`'s `5/64`. Next: review with Astra,
-then test diverse-frame Stage-1 curriculum + multi-seed replication. No
-architecture or tokenizer change.
+**[Whole-name BPE collision curriculum (`SPEC-IMM-WHOLE`) after `SPEC-IMM-MECH` (`4f29740`)](experiments/2026-12-31-whole-name-curriculum.md):**
+Following [`SPEC-IMM-CURRIC`](experiments/2026-12-31-curriculum-open-binding.md)
+(`eb223f9`) and Astra's causal/collision audit [`SPEC-IMM-MECH`](experiments/2026-12-31-query-routing.md)
+(`4f29740`, exposing single-subtoken matching on `Rara/Sara` and `Raka/Rani`),
+**[`SPEC-IMM-WHOLE`](experiments/2026-12-31-whole-name-curriculum.md)**
+compared three bit-for-bit matched 8,192-step curriculum arms (`15,966,352`
+exact supervised tokens, identical `step_0` init, single cosine LR curve,
+`314,864` unique scenes, `0` leaks, complete 8-row counterfactual sets
+balancing both query directions, forced + unrestricted top-1, fixed Stage A
+`/128` denominator; seed 0, L0 dev-only): `curric_baseline_8192` replicated
+`4f29740` (`128/128, 16/16 8w` on `tr_disjoint`, `u_stage1`, `u_entity`,
+`125/128` on `heldout_1tok_open`, `trIng=15/32`, yet collapsed to `62/128,
+0/16 8w` on zero-shot `zs_same_last` and `79/128, 4/16 8w` on trained
+`tr_same_last`). Introducing balanced `1/3 same_first + 1/3 same_last + 1/3
+disjoint` **from step 0 (`curric_whole_8192`)** blocked single-token shortcut
+nucleation altogether — staying in Phase-1 set-copying (`top2=128/128`,
+`u_stage1=75/128, 1/16 8w, nll=0.725`, `0/16` 8w on all collision banks and
+`u_entity`; Rules 1 & 2 `False`). Next: **`SPEC-IMM-WHOLE-S2`** — nucleate
+first in Stage 1 (`0→4,096`), then introduce balanced BPE collisions **only in
+Stage 2** (`4,096→8,192`) so an already-nucleated circuit can recruit a second
+subtoken head without stalling in Phase 1. No architecture or tokenizer change.
 
 ## Repository
 
