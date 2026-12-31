@@ -4,7 +4,9 @@ Use this to resume on another machine or in a new session.
 
 **[Stage A complete](experiments/2026-12-31-stage-a-packed-attention.md):**
 blocked minus standard +7, +10, 0 fresh primary pairs with BOS; keep standard
-as the reference. Inspect unchanged and backwards choices before new fits.
+as the reference. [Response diagnostics](experiments/2026-12-31-stage-a-response-diagnostics.md)
+found neither arm consistently tracked the requested vessel across both
+amount orders. Next: separate number ordering from vessel tracking.
 No architecture or tokenizer change. [Roadmap B](2026-12-31-learning-foundation-roadmap.md)
 requires separate approval.
 
