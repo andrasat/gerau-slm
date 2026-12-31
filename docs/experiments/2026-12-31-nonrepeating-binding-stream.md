@@ -41,6 +41,20 @@ All three seed-0 arms started from identical weights (`torch.equal` on
 - Exact 0-token per-slot length match (`bind == control`), exact 50/50
   `bind` slot balance (`37,638` vs `37,632`), independent ~50/50 `control`
   slot rate (`37,862` vs `37,408`), zero contradictions.
+- **Post-hoc L3 caveat (preserved as separate experimental condition):** an
+  independent packed-row audit (`scripts/stream_order_check.py`) found that
+  because `stream_counter` cycled deterministically in blocks of 6 scenes
+  (`target_slot = (stream_counter // 6) % 2`), `58,885/58,885` (`100%`) of
+  non-first stream scenes in `bind` had their `target_slot` predictable from
+  the previous stream scene's `(slot, is_id_amount)` (vs `29,279/58,885 = 49.7%`
+  in `control`), and `control` had `319` duplicate texts (uniqueness was only
+  asserted on `bind`). A direct 2-scene prepend check on the saved step-2048
+  checkpoints showed `bind_stream_2048` did **not** exploit cross-scene slot
+  copying (`32/64` after slot-0 vs `32/64` after slot-1; `bind_stream_active_2048`:
+  `37/64` vs `30/64`), and Phase-1 set-copying occurred identically in
+  `control_stream_2048`. This run is preserved untouched as its own condition;
+  subsequent stream specs randomize `target_slot`, `lang`, and `kind`
+  independently and assert conditional unpredictability on packed rows in L3.
 - Active vocab: `2,512` active IDs (`bind_stream_active_2048` verified
   `0.00000` max abs drift across all `9,488` inactive tied-embedding rows).
 

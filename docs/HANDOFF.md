@@ -4,22 +4,26 @@ Use this to resume on another machine or in a new session.
 See [research checkpoints](RESEARCH_CHECKPOINTS.md) for findings, decisions
 and the local Stage A model inventory.
 
-**[Stage A through SPEC-IMM-STREAM complete](experiments/2026-12-31-nonrepeating-binding-stream.md):**
-Stage A retained standard packed attention (`+7, +10, 0`). [Order vs recall](experiments/2026-12-31-order-and-recall.md)
-confirmed bilingual syntax beats word bigrams in ID while non-numerical
-restatement fails. [`SPEC-IMM-R`](experiments/2026-12-31-restatement-binding.md)
-showed 512 steps was below acquisition (`52%`); [`SPEC-IMM-ACQ`](experiments/2026-12-31-acquisition-threshold.md)
-caught a Clever-Hans mention-order shortcut (`144/144 → 13–24/144` on swap);
-[`SPEC-IMM-BIND2`](experiments/2026-12-31-balanced-binding.md) closed that
-shortcut and caught finite-exemplar memorization (`64/64` train → `0–2/32`
-recombined). [`SPEC-IMM-STREAM`](experiments/2026-12-31-nonrepeating-binding-stream.md)
-trained on `75,269` unique zero-repeat scenes: **Phase-1 set-copying reached
-`100%` (`128/128` exact top-2, `93–98%` mass, NLL `9.45→0.82`)** on unseen
-stream sets (scoped to the 24 training targets: `0.05–0.79%` mass on held-out
-objects), while **Phase-2 key–value symmetry breaking** below `ln(2)` did not
-yet fire by step 2,048 (`0/64` four-way). Next decision: isolate post-plateau
-horizon, single- vs 2-token keys, and open-vocab copy targets before any
-architecture change.
+**[Phase-2 induction emergence achieved (`SPEC-IMM-IND`)](experiments/2026-12-31-induction-emergence.md):**
+Following Stage A (`+7, +10, 0`), [order vs recall](experiments/2026-12-31-order-and-recall.md),
+[`SPEC-IMM-R`](experiments/2026-12-31-restatement-binding.md),
+[`SPEC-IMM-ACQ`](experiments/2026-12-31-acquisition-threshold.md) (Clever-Hans
+mention-order shortcut), [`SPEC-IMM-BIND2`](experiments/2026-12-31-balanced-binding.md)
+(exemplar memorization), and [`SPEC-IMM-STREAM`](experiments/2026-12-31-nonrepeating-binding-stream.md)
+(Phase-1 rank-24 set-copying), **[`SPEC-IMM-IND`](experiments/2026-12-31-induction-emergence.md)**
+trained `Dense-Small` (seed 0, 4,096 steps, `161,511` zero-repeat i.i.d.
+scenes, `0` duplicates, `p_same_as_prev=0.5001`, 240 open-vocab targets/lang)
+and achieved **full Phase-2 content-addressed induction + token-agnostic
+value copying** (`bind_2tok_open_4096`): **`128/128` (`32/32` four-way,
+`nll=0.0029`)** on unseen zero-repeat sets, **`128/128` (`32/32` four-way)**
+on `recomb_object`, and **`64/64` (`16/16` four-way = `100%`, `m=0.534`) on
+zero-shot held-out target objects** (`milk/broth/egg/bread`) — while 20-key
+training kept QK rank-20 (`39/64`, `3/16` four-way on zero-shot actors;
+double-zero-shot `familiar_object` `18/32`, `4/16` four-way, `m=0.358` vs
+`0.001` control). Next decision: `SPEC-IMM-OPEN` — scale keys (`20→200+`) and
+frames (`4→16+`, incl. cooking) to unlock full zero-shot key + target +
+novel-wording transfer, then replicate across seeds `0, 1, 2`. No architecture
+or tokenizer change.
 
 ## Repository
 
