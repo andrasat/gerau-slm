@@ -4,26 +4,28 @@ Use this to resume on another machine or in a new session.
 See [research checkpoints](RESEARCH_CHECKPOINTS.md) for findings, decisions
 and the local Stage A model inventory.
 
-**[Phase-2 induction emergence achieved (`SPEC-IMM-IND`)](experiments/2026-12-31-induction-emergence.md):**
+**[Nucleation vs. diversity trade-off (`SPEC-IMM-OPEN`) after Phase-2 induction (`SPEC-IMM-IND`)](experiments/2026-12-31-open-key-value-binding.md):**
 Following Stage A (`+7, +10, 0`), [order vs recall](experiments/2026-12-31-order-and-recall.md),
 [`SPEC-IMM-R`](experiments/2026-12-31-restatement-binding.md),
 [`SPEC-IMM-ACQ`](experiments/2026-12-31-acquisition-threshold.md) (Clever-Hans
 mention-order shortcut), [`SPEC-IMM-BIND2`](experiments/2026-12-31-balanced-binding.md)
-(exemplar memorization), and [`SPEC-IMM-STREAM`](experiments/2026-12-31-nonrepeating-binding-stream.md)
-(Phase-1 rank-24 set-copying), **[`SPEC-IMM-IND`](experiments/2026-12-31-induction-emergence.md)**
-trained `Dense-Small` (seed 0, 4,096 steps, `161,511` zero-repeat i.i.d.
-scenes, `0` duplicates, `p_same_as_prev=0.5001`, 240 open-vocab targets/lang)
-and achieved **full Phase-2 content-addressed induction + token-agnostic
-value copying** (`bind_2tok_open_4096`): **`128/128` (`32/32` four-way,
-`nll=0.0029`)** on unseen zero-repeat sets, **`128/128` (`32/32` four-way)**
-on `recomb_object`, and **`64/64` (`16/16` four-way = `100%`, `m=0.534`) on
-zero-shot held-out target objects** (`milk/broth/egg/bread`) — while 20-key
-training kept QK rank-20 (`39/64`, `3/16` four-way on zero-shot actors;
-double-zero-shot `familiar_object` `18/32`, `4/16` four-way, `m=0.358` vs
-`0.001` control). Next decision: `SPEC-IMM-OPEN` — scale keys (`20→200+`) and
-frames (`4→16+`, incl. cooking) to unlock full zero-shot key + target +
-novel-wording transfer, then replicate across seeds `0, 1, 2`. No architecture
-or tokenizer change.
+(exemplar memorization), [`SPEC-IMM-STREAM`](experiments/2026-12-31-nonrepeating-binding-stream.md)
+(Phase-1 rank-24 set-copying), and [`SPEC-IMM-IND`](experiments/2026-12-31-induction-emergence.md)
+(**full Phase-2 induction** on `20` keys × `4` frames × `240` open targets:
+`128/128` unseen, `64/64 = 100%` zero-shot held-out target objects),
+**[`SPEC-IMM-OPEN`](experiments/2026-12-31-open-key-value-binding.md)**
+tested jumping straight from random init to **`273 EN / 275 ID` keys × `240`
+targets × `16` diverse frames** (`153,630` unique scenes, `0` duplicates,
+`p_same_as_prev=0.5022`) within 4,096 steps (seed 0, L0 dev-only): it built
+strong **token-agnostic Phase-1 OV set-copying** (`u_actor m=0.931`,
+`u_entity m=0.958`, double-zero-shot `dbl0Fam m=0.442` & `dbl0_1t m=0.451`,
+`3.1×–3.2×` control), **but stayed in Phase 1** (`nll=1.000/0.913` > `ln 2`,
+`u_actor=63/128`, `u_entity=61/128`, `0/32` four-way, `triggered=False`)
+because ~`50×` key–frame dilution prevented Phase-1 completion before cosine
+LR decayed. Next decision: **`SPEC-IMM-CURRIC`** — compare a 2-stage
+developmental curriculum (Stage 1 `20 × 4` nucleation → Stage 2 `274 × 16`
+open expansion) against equal-compute flat 8,192-step training from scratch.
+No architecture or tokenizer change.
 
 ## Repository
 
