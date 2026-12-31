@@ -4,18 +4,17 @@ Use this to resume on another machine or in a new session.
 See [research checkpoints](RESEARCH_CHECKPOINTS.md) for findings, decisions
 and the local Stage A model inventory.
 
-**[Stage A complete](experiments/2026-12-31-stage-a-packed-attention.md):**
-blocked minus standard +7, +10, 0 fresh primary pairs with BOS; keep standard
-as the reference. [Response diagnostics](experiments/2026-12-31-stage-a-response-diagnostics.md)
-found neither arm consistently tracked the requested vessel across both
-amount orders. [Component checks](experiments/2026-12-31-quantity-components.md)
-found strong exact-prefix recall but weak single-amount restatement and
-ordering. [Order vs recall](experiments/2026-12-31-order-and-recall.md)
-confirmed both arms learned bilingual SVO and reversed EN/ID modifier order
-(beating word bigrams in ID) while failing single-actor object restatement
-and two-actor binding — showing weak restatement is general, not numerical.
-Next proposal: matched restatement/binding control or [Roadmap B](2026-12-31-learning-foundation-roadmap.md),
-not yet run (requires approval). No architecture or tokenizer change.
+**[Stage A & SPEC-IMM-R complete](experiments/2026-12-31-restatement-binding.md):**
+Stage A retained standard packed attention (`+7, +10, 0`). [Order vs recall](experiments/2026-12-31-order-and-recall.md)
+confirmed bilingual word order beats word bigrams in ID while non-numerical
+restatement still fails. [Matched restatement & binding (`SPEC-IMM-R`)](experiments/2026-12-31-restatement-binding.md)
+failed the transfer screen (`+3, −4, −1` on `/208` held-out two-entity pairs,
+`0/312` four-way) because `bind` only reached `52.1%`/`52.9%` even on its own
+reversible two-entity training passages at 512 steps (while reaching `69.3%`/
+`67.9%` on single-entity training slots). Next decision: isolate the
+reversible-binding acquisition threshold (horizon/signal density and/or
+[Roadmap B](2026-12-31-learning-foundation-roadmap.md) vocab/embedding check),
+pending approval. No architecture or tokenizer change.
 
 ## Repository
 

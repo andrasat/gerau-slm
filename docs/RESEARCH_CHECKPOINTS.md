@@ -19,14 +19,17 @@ of recall quality, footprint and latency on the target CPU.
 | [Response and vessel swaps](experiments/2026-12-31-stage-a-response-diagnostics.md) · `3d10f0c` | More correct reversals came with more backwards reversals. Neither arm solved all four variants in any quantity set. Separate copying, binding and ordering. |
 | [Quantity components](experiments/2026-12-31-quantity-components.md) | Both arms scored 66/66 on exact training prefixes but near 50% on single-amount restatement. Only one English training pair and no Indonesian pair explicitly compared two stated counts. The evidence does not isolate an architectural defect. |
 | [Local word order vs actor–object recall](experiments/2026-12-31-order-and-recall.md) | Both arms learned bilingual SVO (190/192 std, 177/192 blk) and reversed EN Adj-N vs ID N-Adj order (88/96 std, 82/96 blk in ID vs 4/32 word bigram), yet failed non-numerical single-actor restatement (7/96, 8/96) and two-actor binding (0/96 four-way). Weak restatement is general, not numerical. |
+| [Matched restatement & binding control](experiments/2026-12-31-restatement-binding.md) | Screen failed (`+3, −4, −1` on `/208` held-out two-entity pairs; `0/312` four-way in both arms). Post-hoc training check exposed the root cause: at 512 steps (~22% share, 12k vocab), `bind` only reached `52.1%`/`52.9%` even on its own reversible two-entity training slots (while starting to separate on single-entity slots at `69.3%`/`67.9%`). |
 
-**Next decision:** does matched restatement/binding practice (covering plain
-objects and/or amounts) improve in-context use in held-out wording beyond equal
-word exposure — or is the 12k-vocab / 32k-unique-token bottleneck ([Roadmap B](2026-12-31-learning-foundation-roadmap.md))
-limiting copy-and-bind circuits first? Keep seeds paired, balance positions,
-and separate novel wording from new combinations. A gain confined to familiar
-templates is not transfer. Reconnect any gain to bilingual cooking facts before
-expanding the curriculum further.
+**Next decision:** before designing more curricula or changing architecture,
+isolate what prevents `Dense-Small` from crossing the reversible-binding
+acquisition threshold on training passages themselves — specifically test
+(a) **optimization/exposure horizon & binding signal share** (whether longer
+training or higher reversible-binding density crosses >90% training
+acquisition and triggers held-out transfer), and/or (b) **[Roadmap B](2026-12-31-learning-foundation-roadmap.md)**
+(whether the 12k tied vocab with ~79% unused rows suppresses induction/binding
+circuit formation). Reconnect any confirmed acquisition gain to bilingual
+cooking facts.
 
 ## Local evidence to retain
 
