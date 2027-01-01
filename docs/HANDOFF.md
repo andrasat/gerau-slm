@@ -4,6 +4,33 @@ Use this to resume on another machine or in a new session.
 See [research checkpoints](RESEARCH_CHECKPOINTS.md) for findings, decisions
 and the local Stage A model inventory.
 
+**[Zero-aux non-colliding medial-opener ablation & joint three-way consistency (`SPEC-IMM-WS-OPEN`)](experiments/2027-01-01-ws-opener-ablation.md):**
+Following [`SPEC-IMM-WS-INV`](experiments/2027-01-01-whitespace-invariance.md) (`ac8b794`)
+and a passage-level BPE token-ID audit showing `"Now, "` (`[78, 379, 44]`) and
+`"Kini, "` (`[75, 1242, 44]`) injected `16,547` `N` and `16,626` `K` tokens
+while only `7,810/15,536` aux passages paired both `init` and `mid`,
+**[`SPEC-IMM-WS-OPEN`](experiments/2027-01-01-ws-opener-ablation.md)**
+retained the original `SPEC-IMM-WHOLE-S2` `0%`-aux Stage-2 binding curriculum
+from locked `step_4096.pt` checkpoints with identical base scene streams,
+non-colliding openers (`"In time, "` / `"Di dalam, "` training; `"In place, "`
+/ `"Di luar, "` held-out eval — L3-verified **`[0, 0]`** `C, H, N, P, K, U`
+and `0` novel-suffix token IDs across 100% of Stage-2 binding passages),
+preserved all Tier C `novel_zs_*` splits, reconciled single-source-of-truth
+decision thresholds, and measured **joint 3-way 8w consistency (`normal ∧
+matched ∧ opener_heldout`, `24/24` prompts/set)** on identical examples
+(seed 0, L0 dev-only): `s2_with_openers` hit **`20/20` (`100%`) `j3`** on
+`tr_same_first` and `tr_disjoint` (vs `12/20` & `13/20` `s2_no_openers`),
+**`19/20` normal / `18/20` `opH` (`no=17/20`, `op2f=4/4`) / `13/20` `j3`** on
+`tr_same_last`, **`18/20` `opH`** on `seen_init_unseen_suf_sl`, and lifted
+`all24_novel_same_last` **`matched` `2.0×` (`31 → 63/480`, `59.5%`, `1.22×`
+retention)** and **`opH` `7.7×` (`10 → 77/480`, `63.6%`)** with zero opener
+memorization (`Rule 2 = True`; `Rule 1 = False` due to `s2_no_openers`'s
+`12–13/20` `trSL` baseline, bare `<BOS>+" X"` capping `trSL j3` at `13/20`,
+and a `-7` `Stage A /128` dip `26 → 19`; `Rule 3 = False` with `all24 normal
+= 3/480`, proving 10 trained initials do not generalize cross-token to unseen
+initials). Ready for `SPEC-IMM-WHOLE-SCALE` with `0%` aux, non-colliding
+openers, mandatory passage-level BPE token-ID audits, and joint 3-way eval.
+
 **[Same-token identity matching vs. cross-token whitespace invariance (`SPEC-IMM-WS-INV`)](experiments/2027-01-01-whitespace-invariance.md):**
 Following Astra's independent whitespace-swap finding on
 [`SPEC-IMM-WHOLE-S2`](experiments/2026-12-31-whole-name-stage2.md) (`a7abebd`),
