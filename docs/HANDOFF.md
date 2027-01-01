@@ -4,27 +4,29 @@ Use this to resume on another machine or in a new session.
 See [research checkpoints](RESEARCH_CHECKPOINTS.md) for findings, decisions
 and the local Stage A model inventory.
 
-**[Whole-name BPE collision curriculum (`SPEC-IMM-WHOLE`) after `SPEC-IMM-MECH` (`4f29740`)](experiments/2026-12-31-whole-name-curriculum.md):**
-Following [`SPEC-IMM-CURRIC`](experiments/2026-12-31-curriculum-open-binding.md)
-(`eb223f9`) and Astra's causal/collision audit [`SPEC-IMM-MECH`](experiments/2026-12-31-query-routing.md)
-(`4f29740`, exposing single-subtoken matching on `Rara/Sara` and `Raka/Rani`),
-**[`SPEC-IMM-WHOLE`](experiments/2026-12-31-whole-name-curriculum.md)**
-compared three bit-for-bit matched 8,192-step curriculum arms (`15,966,352`
-exact supervised tokens, identical `step_0` init, single cosine LR curve,
-`314,864` unique scenes, `0` leaks, complete 8-row counterfactual sets
-balancing both query directions, forced + unrestricted top-1, fixed Stage A
-`/128` denominator; seed 0, L0 dev-only): `curric_baseline_8192` replicated
-`4f29740` (`128/128, 16/16 8w` on `tr_disjoint`, `u_stage1`, `u_entity`,
-`125/128` on `heldout_1tok_open`, `trIng=15/32`, yet collapsed to `62/128,
-0/16 8w` on zero-shot `zs_same_last` and `79/128, 4/16 8w` on trained
-`tr_same_last`). Introducing balanced `1/3 same_first + 1/3 same_last + 1/3
-disjoint` **from step 0 (`curric_whole_8192`)** blocked single-token shortcut
-nucleation altogether — staying in Phase-1 set-copying (`top2=128/128`,
-`u_stage1=75/128, 1/16 8w, nll=0.725`, `0/16` 8w on all collision banks and
-`u_entity`; Rules 1 & 2 `False`). Next: **`SPEC-IMM-WHOLE-S2`** — nucleate
-first in Stage 1 (`0→4,096`), then introduce balanced BPE collisions **only in
-Stage 2** (`4,096→8,192`) so an already-nucleated circuit can recruit a second
-subtoken head without stalling in Phase 1. No architecture or tokenizer change.
+**[Stage-2 BPE collision curriculum solves 12-frame trained whole-name binding (`SPEC-IMM-WHOLE-S2`)](experiments/2026-12-31-whole-name-stage2.md):**
+Preserving the negative finding of [`SPEC-IMM-WHOLE`](experiments/2026-12-31-whole-name-curriculum.md)
+(`9405b38`, where step-0 collisions blocked nucleation at `0/16` 8w),
+**[`SPEC-IMM-WHOLE-S2`](experiments/2026-12-31-whole-name-stage2.md)**
+preserved exact uniform Stage-1 nucleation (`0→4,096`, shared bitwise
+`step_4096` model + AdamW state) and introduced actor-frequency-balanced
+(`ratio=1.1476`), low-partner-predictability (`max_p=0.0630`) Stage-2
+collision pressure on a regular `10×8 = 80`-actor grid (`356` shared-ending
+pairs, `15,991,567` exact matched tokens, cross-length suffix audit over
+`278` Stage 1A actors, all 12 EN & 12 ID frames, forced + unrestricted top-1,
+complete 8-row counterfactual sets; seed 0, L0 dev-only): `curric_whole_s2_8192`
+broke the nucleation barrier completely, hitting **`191/192 (23/24 8w)`
+`tr_same_first`, `190/192 (22/24 8w, nll=0.026)` `tr_same_last`, `192/192
+(24/24 8w)` `tr_disjoint`, `128/128 (16/16 8w)` `u_entity`, `trIng=16/32
+(6/16 4w)`, `Stage A=31/128`, `SPEC-IMM-S` EN `32,32` / ID `30,30`**, and
+beating `curric_baseline_8192` on every zero-shot bank across both Tier B
+(bg-seen `bg_zs_same_last` `169/131` f/t1 vs `150/88`) and Tier C (genuinely
+bg-unseen `novel_zs_disjoint` `160/136, 8/6 8w` vs `114/73, 0/0`). Because
+the `10×8` grid's `11.2%` natural `same_last` rate also lifted baseline to
+`20/24` on `tr_same_last` and zero-shot collisions remained partial (`135/93`
+`novel_zs_same_first`, `124/98` `novel_zs_same_last` — limited by `10`
+initials / `8` suffixes), Rules 1 & 2 returned `False`. Next: scale Stage-2
+subtoken diversity (`10×8 → 15×40+`). No architecture or tokenizer change.
 
 ## Repository
 
