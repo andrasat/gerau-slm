@@ -1,8 +1,38 @@
-# Handoff / current state — 2026-12-31
+# Handoff / current state — 2027-01-01
 
 Use this to resume on another machine or in a new session.
 See [research checkpoints](RESEARCH_CHECKPOINTS.md) for findings, decisions
 and the local Stage A model inventory.
+
+**[Same-token identity matching vs. cross-token whitespace invariance (`SPEC-IMM-WS-INV`)](experiments/2027-01-01-whitespace-invariance.md):**
+Following Astra's independent whitespace-swap finding on
+[`SPEC-IMM-WHOLE-S2`](experiments/2026-12-31-whole-name-stage2.md) (`a7abebd`),
+**[`SPEC-IMM-WS-INV`](experiments/2027-01-01-whitespace-invariance.md)**
+reproduced the exact 1-token `seq[0]` `init_id → mid_id` jump on
+`curric_whole_s2_8192` across all 24 novel shared-ending pairs × 10 non-opener
+frames (`all24`: **`43.2% → 60.7%` top-1, `11/480 → 112/480` 8w**), audited
+Stage 1A background initial overlap (`42/278` for `CHNP`: `CH=15, NP=27`; `0`
+cross-length suffix leaks), and ran 3 matched Stage-2 arms from locked
+`step_4096.pt` checkpoints (`~7.97M` tokens, seed 0, L0 dev-only):
+(1) standard Stage-2 binding (`s2_whole_standard`) learned an asymmetric
+cross-token map on trained initials (`tr_same_last` `cross_10f=20/20` vs
+`same_10f=2/20`, `nll=1.604`), yet transferred cross-token to unseen suffixes
+on those trained initials (`seen_init_unseen_suf_sl`: `146/117 f/t1, 12/20 8w`);
+(2) 50/50 medial-opener alternation inside binding scenes (`s2_ws_equiv`)
+repaired the trained-initial same-token collapse (**`tr_same_last` `same_10f`:
+`2/20 → 15/20 8w`, `nll 1.604 → 0.462`; `cross_10f=17/20` still climbing**,
+`u_entity=16/16`, `Stage A=26/128`, `SPEC-IMM-S` EN `32,31` / ID `31,30`;
+`crit1=False` by 1 set on `cross_10f`); (3) 10% passive non-binding
+orthographic coreference on `C, H` **failed (`crit2=False`)** (`ch_aligned`
+`0/80` cross/same) and actively degraded `ch_aligned` same-token transfer vs
+no-aux `curric_whole_s2_8192` (`29/80 → 2/80` std, `0/80` equiv; untouched
+`np_unaligned` stayed `13/80` std, `7/80` equiv). Next (`WHOLE-SCALE`): drop
+non-binding aux, keep medial-opener alternation inside binding scenes, retain
+both `cross-token` and `same-token` (plus `natural_openers_2f`) evals, reserve
+both `seen_init_unseen_suf_*` and held-out-initial sets, and scale Stage-2
+initial/suffix breadth. Prior negative (`SPEC-IMM-WHOLE`, `9405b38`) and
+positive (`SPEC-IMM-WHOLE-S2`, `a7abebd`) findings preserved untouched; no
+architecture or tokenizer change.
 
 **[Stage-2 BPE collision curriculum solves 12-frame trained whole-name binding (`SPEC-IMM-WHOLE-S2`)](experiments/2026-12-31-whole-name-stage2.md):**
 Preserving the negative finding of [`SPEC-IMM-WHOLE`](experiments/2026-12-31-whole-name-curriculum.md)
