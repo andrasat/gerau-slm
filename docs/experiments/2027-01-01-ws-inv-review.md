@@ -59,3 +59,33 @@ The opener adds context and changes positions, unlike the one-ID swap.
   does not reproduce encoding a leading space. `Sekar` changes both IDs
   `[83,7546] → [4150,266]`. Separate split-changing names from the
   single-ID test. The trained and all24 results above are unaffected.
+
+## Follow-up: held-out actor strings are not held-out token IDs
+
+L3: rebuilt `pack_ws_stage2_arms` at seed 0; all three `_rows_sha256`
+digests matched preflight. Split `input_ids[:supervised_tokens]` at BOS
+using `record_ids`. Count initial token IDs in `open/` and `aux/` only
+(not background). In auxiliary passages, classify both name mentions
+by matching adjacent ID pairs to the 48 initial and 48 medial encodings
+of `AUX_NAMES`. These are input occurrences, not optimizer steps.
+
+| Arm | N | P | K | C | H | Initial → medial | Medial → medial |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Control | 16,525 | 0 | 16,635 | 657 | 677 | 7,811 | 7,724 |
+| Standard | 1,937 | 0 | 1,910 | 644 | 648 | 7,856 | 7,892 |
+| Equiv | 16,547 | 0 | 16,626 | 655 | 674 | 7,810 | 7,726 |
+
+`Now,` begins with ID 78 (`N`), `Kini,` with 75 (`K`). This is not
+exposure to held-out binding answers or to N/P as auxiliary actors.
+It does invalidate treating N and P as equally untouched embeddings.
+In equiv only 7,810/15,536 auxiliary scenes present the name in both
+forms. A period followed by a space still gives a medial token. No
+auxiliary scene presents medial then initial. Audit actual token pairs
+and reserve opener IDs separately before testing alignment again.
+
+The reported trained-initial embedding cosines are similar for control
+(0.2778) and equiv (0.2799), despite 0/20 vs 15/20 trained same-token
+eights. Cosine similarity is not a diagnostic of successful binding.
+Also retain the standard → equiv regressions: seen-initial/unseen-suffix
+shared-ending cross-token eights 12/20 → 4/20 and `heldout_1tok_open`
+12/16 → 5/16. Neither the benefit nor the harm isolates one intervention.
