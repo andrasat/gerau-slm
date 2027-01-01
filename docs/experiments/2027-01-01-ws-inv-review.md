@@ -1,0 +1,61 @@
+# Independent check of WS-INV (ac8b794)
+
+[Report](2027-01-01-whitespace-invariance.md) ·
+[run contract](../superpowers/specs/2027-01-01-whitespace-invariance.md).
+Read-only checkpoint review, seed 0, L0 dev-only CPU. No fitting.
+
+**Finding:** the combined intervention improves consistency on familiar
+names. It does not establish a general whitespace-invariant matcher.
+
+L3 artifact checks: rebuilt the 15 evaluation bank hashes, checked the
+locked S1 hashes and all nine WS checkpoint digests. Independently
+recomputed forced and strict vocabulary-wide wins and complete consecutive
+fours/eights on 11,488 inputs per WS endpoint (34,464 total), including
+the all24 subgroup counts. All matched the saved aggregates. On the prior
+S2 checkpoint the new all24 bank reproduced 1,658 → 2,331 top-1 /3,840
+and 11 → 112 eights /480. This replicates the **effect**, not the identical
+prompts of our earlier 1,736 → 2,413 and 4 → 116 check: WS draws new
+answers per pair/frame, whereas we reused S2 `novel_zs_disjoint` answers
+per language/frame for every pair.
+
+## Post-hoc joint consistency on the same sets
+
+Rebuild `build_ws_eval_banks(build_ws_pools(base, tok))` in
+`scripts/immersion_ws_invariance.py`. Use `tr_same_last` excluding
+frames 8 and 9, and the complete all24 bank. For each stored prompt
+encode `BOS + tok.encode(prefix + prompt)` without EOS. Prefix is empty,
+one space, or `MEDIAL_OPENER[language]` (`Now, ` / `Kini, `). Use
+`query_routing.checkpoint` at 8192, eval mode, CPU, two threads, batch by
+length (48). Require `alternatives[row["key"]]` as a leading-space
+token to beat every other logit strictly. AND across all eight rows
+per set, then intersect the **same set IDs** across prefix conditions.
+The opener adds context and changes positions, unlike the one-ID swap.
+
+| Names | Endpoint | Empty | Space | Opener | Empty AND space | All three |
+|---|---|---:|---:|---:|---:|---:|
+| Trained /20 | prior S2 | 20 | 3 | 1 | 3 | 1 |
+| Trained /20 | standard | 20 | 2 | 2 | 2 | 2 |
+| Trained /20 | equiv | 17 | 15 | 16 | 15 | 15 |
+| Novel /480 | prior S2 | 11 | 112 | 50 | 11 | 7 |
+| Novel /480 | standard | 0 | 32 | 15 | 0 | 0 |
+| Novel /480 | equiv | 2 | 14 | 20 | 1 | 0 |
+
+## Review notes
+
+- Both gates failed. The written contract calls for cross ≥18 and
+  same-token improvement ≥10 on trained names; the report table says
+  ≥18, same ≥15 and improvement ≥8. The contract requires ≥15 additional
+  C/H cross-token eights and a narrower gap; the code only checks the
+  ≥15 gain and the report lists different ≥8 thresholds. Observed:
+  17 cross and +13 same on trained names, zero gain on C/H.
+- The standard and equiv arms change opener frequency **and** whether
+  auxiliary passages repeat a name. Equiv also had 1,905 fewer binding
+  scenes and 20,927 fewer supervised tokens. Prior S2 is not a matched
+  no-auxiliary control. A causal claim about either component or a
+  particular attention circuit is premature. Compare opener on/off at
+  fixed auxiliary policy, preferably no auxiliary passages in either arm,
+  with identical binding scenes and recorded token budgets.
+- For 16/160 `bg_zs_disjoint` same-token prompts, the first-token edit
+  does not reproduce encoding a leading space. `Sekar` changes both IDs
+  `[83,7546] → [4150,266]`. Separate split-changing names from the
+  single-ID test. The trained and all24 results above are unaffected.
